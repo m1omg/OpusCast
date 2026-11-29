@@ -339,7 +339,13 @@ class OpusCastWindow(QMainWindow):
         self.events_pending = False  # a SUBSCRIBE is on its way
         self.play_icon = "play"
         self.worker = Worker(self._on_worker_error)
-        self.leveler = None  # evens out the sound (core.Leveler), made when first needed
+        # what's done to the sound on its way to the TV (opuscast_sound): evened out, equalized
+        self.sound = core.sound.Sound.from_config(self.cfg) if core.sound.have_ffmpeg() else core.sound.Sound()
+        self.sound_syncing = False
+        self.sound_timer = QTimer(self)
+        self.sound_timer.setSingleShot(True)
+        self.sound_timer.setInterval(700)  # (sliders: once they've stopped moving)
+        self.sound_timer.timeout.connect(self._apply_sound)
         self.preview = Preview(self._on_preview_error)
         self.seek_timer = self._timer(350, lambda: self.seek_to(self.slider.value() / 10))
         self.vol_timer = self._timer(150, self._send_volume)
@@ -406,6 +412,7 @@ class OpusCastWindow(QMainWindow):
         self.setCentralWidget(central)
         self.devices_popup = self._build_device_popup()
         self.desk_popup = self._build_desktop_popup()
+        self.sound_popup = self._build_sound_popup()
 
     @staticmethod
     def _line():
@@ -629,17 +636,78 @@ class OpusCastWindow(QMainWindow):
         self.intro_switch.setToolTip(_("Play the Skynet boot animation before each video"))
         self.intro_switch.setChecked(bool(self.cfg.get("intro")) and intro.available()[0])
         self.intro_switch.toggled.connect(self._on_intro_toggled)
-        self.even_switch = QCheckBox(_("Even out the sound"))
-        self.even_switch.setToolTip(_("Loud scenes quieter, quiet ones louder: OpusCast reads the loudness ahead and "
-                                      "rides the TV's volume (the file isn't changed or re-encoded)"))
-        self.even_switch.setChecked(bool(self.cfg.get("even_sound")) and core.Leveler.available())
-        self.even_switch.toggled.connect(self._on_even_toggled)
+        self.sound_button = QToolButton()
+        self.sound_button.setToolTip(_("Even out the sound, equalizer"))
+        self.sound_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.sound_button.setIcon(self._icon("SP_MediaVolume"))
+        self.sound_button.clicked.connect(lambda: self.sound_popup.show_under(self.sound_button))
         row.addWidget(self.preview_switch)
         row.addWidget(self.intro_switch)
-        row.addWidget(self.even_switch)
+        row.addWidget(self.sound_button)
         row.addStretch(1)
         row.addWidget(label(_("Keep OpusCast open while you watch"), "dim"))
         return bar
+
+    def _build_sound_popup(self):
+        """The sound on its way to the TV: evened out (Off, Light, Normal, Night), a 10-band equalizer
+        with presets, and keeping surround sound for a soundbar."""
+        snd = core.sound
+        pop = Popup(self)
+        box = QVBoxLayout(pop)
+        box.setContentsMargins(14, 14, 14, 14)
+        box.setSpacing(10)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.addWidget(label(_("Even out the sound")), 0, 0)
+        self.level_combo = QComboBox()
+        for key, name in snd.level_names().items():
+            self.level_combo.addItem(name, key)
+        self.level_combo.setToolTip(_("Loud scenes quieter, quiet ones louder. Light keeps more of the film's "
+                                      "range, Night is for watching quietly."))
+        grid.addWidget(self.level_combo, 0, 1)
+        grid.addWidget(label(_("Equalizer")), 1, 0)
+        self.eq_combo = QComboBox()
+        for key, name in snd.preset_names().items():
+            self.eq_combo.addItem(name, key)
+        grid.addWidget(self.eq_combo, 1, 1)
+        box.addLayout(grid)
+        bands = QWidget()
+        bands.setToolTip(_("Hz; each band up to 12 dB up or down"))
+        row = QHBoxLayout(bands)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.eq_sliders = []
+        for f in snd.BANDS:
+            col = QVBoxLayout()
+            sl = QSlider(Qt.Orientation.Vertical)
+            sl.setRange(int(-snd.EQ_RANGE * 2), int(snd.EQ_RANGE * 2))  # half dB steps
+            sl.setTickPosition(QSlider.TickPosition.TicksLeft)
+            sl.setTickInterval(int(snd.EQ_RANGE * 2))
+            sl.setMinimumHeight(130)
+            sl.valueChanged.connect(self._on_eq_slider)
+            col.addWidget(sl, 1, Qt.AlignHCenter)
+            col.addWidget(label(f"{f // 1000}k" if f >= 1000 else str(f), "dim", align=Qt.AlignHCenter))
+            row.addLayout(col)
+            self.eq_sliders.append(sl)
+        box.addWidget(bands)
+        self.surround_switch = QCheckBox(_("Keep surround sound"))
+        self.surround_switch.setToolTip(_("For a soundbar or receiver: 5.1 sound stays 5.1. Off: stereo with the "
+                                          "voices forward, for the TV's own speakers."))
+        box.addWidget(self.surround_switch)
+        box.addWidget(label(_("Done to the sound only - the picture isn't re-encoded, and the TV's volume stays "
+                              "yours."), "dim", wrap=True))
+        if not snd.have_ffmpeg():
+            for w in (self.level_combo, self.eq_combo, bands, self.surround_switch):
+                w.setEnabled(False)
+            missing = label(_("Processing the sound needs ffmpeg. Install it with:") + "\n" + core.install_hint(["subs"]),
+                            wrap=True)
+            missing.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            box.addWidget(missing)
+        pop.setMinimumWidth(380)
+        self._show_sound(self.sound)
+        self.level_combo.currentIndexChanged.connect(self._on_sound_changed)
+        self.eq_combo.currentIndexChanged.connect(self._on_eq_preset)
+        self.surround_switch.toggled.connect(self._on_sound_changed)
+        return pop
 
     def _build_device_popup(self):
         pop = Popup(self)
@@ -1167,8 +1235,13 @@ class OpusCastWindow(QMainWindow):
         self.gen += 1
         entry, data = subtitle if subtitle else (None, None)
         if media is None:
+            processed = None
+            if kind == "movie" and self.sound.active:
+                processed, why = core.prepare_sound(path, self.sound, self.tv)
+                if why:
+                    self.show_info(_("The sound goes to the TV as it is: {why}").format(why=why), WARNING)
             try:
-                media = self.server.publish(path, data)
+                media = self.server.publish(path, data, processed=processed)
             except OSError as e:
                 self.show_info(_("Can't read that file: {error}").format(error=e), ERROR)
                 self.stack.setCurrentIndex(0)
@@ -1201,7 +1274,6 @@ class OpusCastWindow(QMainWindow):
         if not self.event_sids and not self.events_pending:  # e.g. the TV didn't answer until it was allowed
             self._subscribe_events(self.tv)
         self._start_on_tv(self.session)
-        self._level_follow()
         after(15000, self._check_fetched, gen)
         if kind == "movie" and subs is None:
             def find():
@@ -1423,8 +1495,9 @@ class OpusCastWindow(QMainWindow):
                 if dur:
                     self.tv_dur = float(dur)
                 self.tv_state = state
-        if self.leveler:
-            self.leveler.saw(pos if current else None, current and state == "PLAYING" and s["seen_playing"])
+        if current and s["media"].get("sound_error") and not s.get("sound_error_shown"):
+            s["sound_error_shown"] = True
+            self.show_info(_("Processing the sound failed: {error}").format(error=s["media"]["sound_error"]), WARNING)
         if self.hold:
             target, since, limit = self.hold
             arrived = current and pos is not None and s["seen_playing"] and target - 2 <= pos <= target + 8
@@ -1439,7 +1512,8 @@ class OpusCastWindow(QMainWindow):
             if self._follow_desktop(s, state, uri):
                 return
         else:
-            finished = s["seen_playing"] and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours)
+            finished = s["seen_playing"] and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours) \
+                and not core.restarting(s["media"])
         if finished:
             # a song that stopped at its end: the next one (stopped half-way: the TV's Stop button)
             length = self.tv_dur or s["tags"].get("duration") or 0
@@ -1533,8 +1607,6 @@ class OpusCastWindow(QMainWindow):
             return
         self.poller.active = False
         self.gen += 1
-        if self.leveler:
-            self.leveler.unfollow()  # the user's volume back on the TV
         if s["kind"] == "movie" and s["seen_playing"]:
             pos, dur = self.est_pos(), self.tv_dur
             watched = bool(dur) and (pos >= dur - 90 or pos >= dur * 0.95)
@@ -1682,10 +1754,12 @@ class OpusCastWindow(QMainWindow):
             cover = media.song_cover(path, tags)
             art = pixmap_from(data=cover[1], box=(280, 280)) if cover else None
             play, mime = path, None
-            if media.needs_mp3(tv, core.mime_of(path, "audio")):  # the TV doesn't list this format
-                post(self._status_if, gen, _("Converting the song for the TV…"))
+            snd = self.sound
+            if media.needs_mp3(tv, core.mime_of(path, "audio"), snd):  # processed, or the TV doesn't list it
+                post(self._status_if, gen, _("Getting the song ready…") if snd.active
+                     else _("Converting the song for the TV…"))
                 try:
-                    play, mime = media.to_mp3(path), "audio/mpeg"
+                    play, mime = media.to_mp3(path, sound=snd), "audio/mpeg"
                 except (core.TVError, OSError) as e:
                     post(self._track_failed, gen, files, index, str(e))
                     return
@@ -1715,11 +1789,11 @@ class OpusCastWindow(QMainWindow):
         self.tracks_button.setText(f"☰  {index + 1} / {len(files)}")
         self._update_status()
         if index + 1 < len(files):  # have the next song ready (converted, if this TV needs that)
-            nxt, tv = files[index + 1], self.tv
+            nxt, tv, snd = files[index + 1], self.tv, self.sound
 
             def prepare_next():
-                if media.needs_mp3(tv, core.mime_of(nxt, "audio")):
-                    media.to_mp3(nxt)
+                if media.needs_mp3(tv, core.mime_of(nxt, "audio"), snd):
+                    media.to_mp3(nxt, sound=snd)
             threading.Thread(target=self._quietly, args=(prepare_next,), daemon=True).start()
 
     def _track_failed(self, gen, files, index, error):
@@ -1920,7 +1994,7 @@ class OpusCastWindow(QMainWindow):
         self._show_player(_("Your desktop"), _("Choose what to show in the window that opens…") if kind == "wayland"
                           else _("Starting the screen capture…"))
         screen = self.cfg.get("desk_screen")
-        cast = desk.DesktopCast(even=self.even_switch.isChecked(),
+        cast = desk.DesktopCast(even=self.sound,
                                 height=int(self.cfg.get("desk_height", 1080)), fps=int(self.cfg.get("desk_fps", 30)),
                                 sound=bool(self.cfg.get("desk_sound", True)),
                                 area=self._cast_area() if kind in ("x11", "windows") else None,
@@ -2276,42 +2350,95 @@ class OpusCastWindow(QMainWindow):
         self.vol_timer.start()
 
     def _send_volume(self):
-        if self.leveler and self.leveler.active:
-            self.leveler.set_base(self.volume.value())  # the level it evens out around
-        elif self.tv:
+        if self.tv:
             self.worker.submit(self.tv.set_volume, self.volume.value())
 
     def _show_volume(self, volume):
-        """The TV's volume - or, while the sound is evened out, the user's own (the TV's follows the sound)."""
-        if self.leveler:
-            volume = self.leveler.observed(volume)
         self.setting_vol = True
         self.volume.setValue(int(volume))
         self.setting_vol = False
 
-    # ------------------------------------------------------------ evening out the sound
+    # ------------------------------------------------------------ the sound
 
-    def _on_even_toggled(self, on):
-        if on and not core.Leveler.available():
-            self.even_switch.setChecked(False)
-            self.show_info(_("Evening out the sound needs ffmpeg."), WARNING)
+    def _show_sound(self, snd):
+        """Put these settings in the sound panel and on its button."""
+        self.sound_syncing = True
+        self.level_combo.setCurrentIndex(max(0, self.level_combo.findData(snd.even)))
+        self.eq_combo.setCurrentIndex(max(0, self.eq_combo.findData(snd.eq_preset())))
+        for sl, g in zip(self.eq_sliders, snd.eq):
+            sl.setValue(int(round(g * 2)))
+        self.surround_switch.setChecked(snd.keep_surround)
+        self.sound_syncing = False
+        self._sound_label(snd)
+
+    def _sound_label(self, snd):
+        text = _("Sound") if snd.even == "off" else core.sound.level_names()[snd.even]
+        if any(snd.eq):
+            text += " · " + _("EQ")
+        self.sound_button.setText(text + "  ▾")
+
+    def _sound_now(self):
+        return core.sound.Sound(self.level_combo.currentData() or "off", [sl.value() / 2 for sl in self.eq_sliders],
+                                self.surround_switch.isChecked())
+
+    def _on_eq_preset(self, _index):
+        if self.sound_syncing:
             return
-        self.cfg["even_sound"] = on
+        key = self.eq_combo.currentData()
+        if key in core.sound.EQ_PRESETS:
+            self.sound_syncing = True
+            for sl, g in zip(self.eq_sliders, core.sound.EQ_PRESETS[key]):
+                sl.setValue(int(round(g * 2)))
+            self.sound_syncing = False
+        self._on_sound_changed()
+
+    def _on_eq_slider(self, _value):
+        if self.sound_syncing:
+            return
+        self.sound_syncing = True
+        self.eq_combo.setCurrentIndex(max(0, self.eq_combo.findData(self._sound_now().eq_preset())))
+        self.sound_syncing = False
+        self._on_sound_changed()
+
+    def _on_sound_changed(self, *_args):
+        if self.sound_syncing:
+            return
+        self._sound_label(self._sound_now())
+        self.sound_timer.start()
+
+    def _apply_sound(self):
+        """Save the new sound settings and use them for what plays now."""
+        new, old = self._sound_now(), self.sound
+        if new == old:
+            return
+        self.sound = new
+        new.to_config(self.cfg)
         self._save()
         s = self.session
-        if s and s["kind"] == "desktop" and s.get("cast"):
-            self.show_info(_("The desktop's sound is evened out from the next time you cast it."))
-        self._level_follow(self.est_pos() if s else None)
+        if not (s and self.tv):
+            return
+        if s["kind"] == "movie":
+            media_obj = s["media"]
+            proc = media_obj.get("processed")
+            pos = self.est_pos()
+            if proc is not None and new.active:  # the stream again from here, with the new sound
+                proc["sound"] = new
+                self.hold = (pos, time.monotonic(), 15.0)
+                self.worker.submit(core.restart_processed, self.tv, self.server, media_obj, pos,
+                                   done=lambda _r: self.poller.wake.set())
+            elif proc is not None or new.active:  # processed from now on, or not any more
+                self._restart_sound(s)
+        elif s["kind"] == "music":
+            self.show_info(_("The songs sound like this from the next one on."))
+        elif s["kind"] == "desktop" and s.get("cast"):
+            self.show_info(_("The desktop's sound changes from the next time you cast it."))
 
-    def _level_follow(self, start=None):
-        """Even out what plays now (videos and songs), or let go of the TV's volume."""
-        s = self.session
-        if s and self.tv and s["kind"] in ("movie", "music") and s["path"] and self.even_switch.isChecked():
-            if self.leveler is None:
-                self.leveler = core.Leveler()
-            self.leveler.follow(self.tv, s["path"], s["start_at"] if start is None else start)
-        elif self.leveler:
-            self.leveler.unfollow()
+    def _restart_sound(self, s):
+        """Start the video again from here, as it is or with its sound processed, with its subtitle."""
+        entry = s["sub_entry"] if s.get("sub_on") else None
+        data = s["media"]["subs"].get(s["paths"].get(entry["id"])) if entry else None
+        self._start_session("movie", s["path"], self.est_pos(), subtitle=(entry, data) if data else None,
+                            subs_on=data is not None, subs=s["subs"])
 
     # ------------------------------------------------------------ preview
 
@@ -2459,11 +2586,7 @@ class OpusCastWindow(QMainWindow):
     def closeEvent(self, event):  # noqa: N802 - Qt's name
         s, tv = self.session, self.tv
         sids = dict(self.event_sids)
-        lev = self.leveler
-
         def shutdown():
-            if lev:
-                lev.close(wait=True)  # the user's volume back on the TV
             if s:
                 self._quietly(tv.stop, timeout=2.5)
             for service, sid in sids.items():

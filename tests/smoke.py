@@ -6,6 +6,7 @@ TV's sources and, with --desktop, casting the screen: the TV leaves it and comes
 and with Enter). Exit status 0 when the TV got what it should have."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -205,40 +206,127 @@ def desktop_checks(env, tv):
     cli.stop()
 
 
-def level_curve_checks():
-    """The decisions of the sound leveler on made-up loudness: speech, a loud scene, a whisper."""
-    c = core.LevelCurve()
-    for i in range(600):  # a minute: speech at -24 LUFS, 40-43 s an explosion at -8, 50-56 s a whisper at -38
-        t = i / 10
-        c.add(t, -8.0 if 40 <= t < 43 else -38.0 if 50 <= t < 56 else -60.5 if 20 <= t < 21 else -24.0)
-    check(c.level == -24.0, f"the programme's level is its speech ({c.level}), not its loud scene")
-    check(c.target(10) == 0.0, "speech stays as it is")
-    check(c.target(38.9) < -9, "turned down already a moment before the explosion")
-    check(abs(c.target(41) + (16 - c.THRESHOLD) * (1 - 1 / c.RATIO)) < 0.01, "the explosion 3:1 above the threshold")
-    check(0 < c.target(53) <= c.BOOST, "the whisper turned up a little")
-    check(c.target(20.5) == 0.0, "a pause isn't turned up")
-    g = [c.step(t / 10, 0.1) for t in range(380, 480)]
-    check(min(g) < -9 and min(g) < g[65] < 0 and g[-1] == 0, "after the explosion it comes back up slowly")
-    check(core.volume_for(20, 0) == 20 and core.volume_for(20, -10) == 10 and core.volume_for(20, 6) == 30
-          and core.volume_for(0, 6) == 0, "volumes: 10 dB is half or double the number, muted stays muted")
+def loudness(cmd_or_path, seconds=None):
+    """Short-term loudness (LUFS) every 0.1 s and the true peak (dBFS) of a file, or of what an ffmpeg
+    command writes."""
+    meter = ["ffmpeg", "-nostats", "-hide_banner", "-i", "-" if isinstance(cmd_or_path, list) else cmd_or_path,
+             "-map", "0:a:0", "-af", "aresample=48000,ebur128=peak=true:framelog=info", "-f", "null", "-"]
+    src = subprocess.Popen(cmd_or_path, stdout=subprocess.PIPE) if isinstance(cmd_or_path, list) else None
+    out = subprocess.run(meter, stdin=src.stdout if src else None, capture_output=True, text=True).stderr
+    if src:
+        src.wait()
+    values = [(float(t), float(v)) for t, v in re.findall(r"t:\s*([0-9.]+)\s.*?S:\s*(-?[0-9.]+)", out)]
+    peaks = re.findall(r"Peak:\s*(-?[0-9.]+)", out)
+    return values, float(peaks[-1]) if peaks else None
 
 
-def even_sound_checks(env, tv, media):
-    """opuscast --even-sound on a video with a loud scene: the TV is turned down for it, up again after,
-    and the user's volume is back at the end."""
+def average(values, lo, hi):
+    v = [x for t, x in values if lo <= t < hi]
+    return sum(v) / len(v) if v else float("nan")
+
+
+def streams(cmd):
+    """codec[,channels] of each stream in what an ffmpeg command writes."""
+    data = subprocess.run(cmd, capture_output=True).stdout
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels", "-of", "json", "-"],
+                         input=data, capture_output=True).stdout
+    return [",".join(str(x[k]) for k in ("codec_name", "channels") if k in x)
+            for x in json.loads(out or b"{}").get("streams", [])]
+
+
+def processing_checks(media):
+    """The sound processing itself: a clip with a scene 18 dB louder than the rest."""
+    import opuscast_sound as snd
     clip = os.path.join(media, "loud scene.mp4")
-    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=16", "-f", "lavfi", "-i", "sine=f=300:r=48000:d=16",
-           "-af", "volume='if(between(t,7,10),8,1)':eval=frame", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-shortest", clip)
-    tv.volume, tv.volumes = 20, []
-    threading.Timer(15, tv.leave).start()  # the video's end
-    code, out = run_cli(env, ["--even-sound", clip], seconds=60)
-    played = [v for t, v in tv.volumes]
-    print("    volumes:", tv.volumes, flush=True)
-    check(code == 0 and "Evening out the sound" in out, "the command evened out the sound")
-    check(played and min(played) <= 13, "the TV was turned down for the loud scene")
-    check(played and max(played) <= 21, "speech wasn't turned up")
-    check(tv.volume == 20, "the user's volume is back on the TV at the end")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=20", "-f", "lavfi",
+           "-i", "anoisesrc=c=pink:r=48000:d=20:a=0.3", "-af",
+           "bandpass=f=1000:w=1.5:t=o,volume='if(between(t,8,12),8,1)':eval=frame,aformat=channel_layouts=5.1",
+           "-c:v", "libx264", "-g", "50", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-shortest", clip)
+    info = snd.probe(clip)
+    check(info and info["video"] == "h264" and info["audio"][0]["channels"] == 6 and 19 < info["duration"] < 21,
+          "ffprobe reads the clip: H.264 and 5.1 sound, 20 s")
+    check(snd.container_for(info) == ("mpegts", "video/mpeg"), "H.264 goes out in MPEG-TS")
+    before, _peak = loudness(clip)
+    jump = average(before, 9, 12) - average(before, 3, 7)
+    for level, most in (("light", 9), ("normal", 5), ("night", 3)):
+        after, peak = loudness(snd.stream_command(clip, info, snd.Sound(level), container="mpegts"))
+        left = average(after, 9, 12) - average(after, 3, 7)
+        check(abs(left) <= most and peak <= -0.9,
+              f"{level}: the loud scene {jump:.1f} dB over the rest before, {left:.1f} dB after; peak {peak} dBFS")
+    out = streams(snd.stream_command(clip, info, snd.Sound("normal")))
+    check(out == ["h264", "aac,2"], f"the picture copied, the sound AAC stereo with voices forward ({out})")
+    out = streams(snd.stream_command(clip, info, snd.Sound("normal", keep_surround=True)))
+    check(out == ["h264", "ac3,6"], f"keep surround: AC-3 5.1 ({out})")
+    for gains in snd.EQ_PRESETS.values():
+        r = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=1", "-af",
+                            snd.build_chain(snd.Sound("off", gains)), "-f", "null", "-"], capture_output=True)
+        if r.returncode:
+            break
+    check(r.returncode == 0, "every equalizer preset is a filter ffmpeg takes")
+    s = snd.Sound.from_config({"even_sound": True})
+    check(s.even == "normal" and not any(s.eq), "the earlier on/off setting is Normal now")
+    return clip
+
+
+def serving_checks(tv, clip):
+    """A processed video from the media server: time seeks (DLNA TimeSeekRange), a start part-way
+    through with subtitles to match, and seeking a TV that doesn't fetch it again."""
+    server = core.MediaServer(port=8840)
+    srt = b"1\n00:00:02,000 --> 00:00:04,000\nfirst\n\n2\n00:00:12,500 --> 00:00:14,000\nlater\n"
+    processed, why = core.prepare_sound(clip, core.sound.Sound("night"))
+    item = server.publish(clip, srt, processed=processed)
+    url = f"http://127.0.0.1:{server.port}{item['url_path']}"
+    req = urllib.request.Request(url, headers={"TimeSeekRange.dlna.org": "npt=9.5-",
+                                               "getAvailableSeekRange.dlna.org": "1"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        answer, body = r.headers.get("TimeSeekRange.dlna.org"), r.read()
+    check(answer and answer.startswith("npt=0:00:08.000-"), f"a time seek starts on the keyframe before it ({answer})")
+    with tempfile.NamedTemporaryFile(suffix=".ts", delete=False) as f:
+        f.write(body)
+    got = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f.name],
+                         capture_output=True, text=True).stdout.strip()
+    os.remove(f.name)
+    got = float(got) if got.replace(".", "", 1).isdigit() else 0.0
+    check(11 < got < 13.5, f"and goes on from there to the end ({got:.1f} s)")
+    with urllib.request.urlopen(f"http://127.0.0.1:{server.port}{item['sub_path']}?oc_t=10", timeout=5) as r:
+        shifted = r.read()
+    check(shifted.startswith(b"1\n00:00:02,500 --> 00:00:04,000\nlater"),
+          "subtitles for a video sent from 10 s: times shifted, what's over left out")
+
+    dev = core.TV.from_location(tv.location)
+    core.play_media(dev, server, item, start_at=9)
+    sent = tv.didl[-1]
+    check("oc_t=8" in sent["url"] and "DLNA.ORG_OP=10" in sent["protocolInfo"],
+          f"resuming at 9 s sends it from the keyframe at 8 s ({sent['url'].rsplit('/', 1)[-1]})")
+    time.sleep(1.5)
+    pos = dev.position()[0]
+    check(pos is not None and 8 <= pos <= 11, f"the TV's position counts from there ({pos})")
+    n = len(tv.didl)
+    dev.seek(15)  # this TV turns down REL_TIME seeks and doesn't fetch the video again
+    check(len(tv.didl) > n and "oc_t=14" in tv.didl[-1]["url"],
+          f"a seek the TV doesn't do sends it again from there ({tv.didl[-1]['url'].rsplit('/', 1)[-1]})")
+    check(not tv.volumes, "the TV's volume was never touched")
+    tv.leave()
+    server.close()
+
+
+def even_sound_checks(env, tv, media, clip):
+    """opuscast --even-sound: the video with its sound processed, the TV's volume left alone; songs too."""
+    tv.volumes = []
+    threading.Timer(12, tv.leave).start()  # the video's end
+    code, out = run_cli(env, ["--even-sound", "night", "--eq", "dialogue", clip], seconds=60)
+    sent = tv.didl[-1]
+    check(code == 0 and "Sound: evened out (Night)" in out, "the command evened out the sound")
+    check(sent["url"].endswith(".ts") and "DLNA.ORG_OP=10" in sent["protocolInfo"],
+          "the TV got an MPEG-TS it seeks in by time")
+    check(any(f.get("kind") == "processed" and f.get("ts") and f.get("bytes", 0) > 100000 for f in tv.fetched),
+          "the TV could fetch it")
+    check(not tv.volumes, "the TV's volume was never touched")
+    before = len(tv.didl)
+    code, _out = run_cli(env, ["--even-sound", os.path.join(media, "01 one.mp3"), os.path.join(media, "02 two.opus")])
+    songs = [d for d in tv.didl[before:] if d["class"].endswith("musicTrack")]
+    check(code == 0 and len(songs) == 2 and all(d["mime"] == "audio/mpeg" for d in songs),
+          "songs: both evened out (into MP3s) and played")
 
 
 def main():
@@ -281,9 +369,10 @@ def main():
           "the TV could fetch the photos")
 
     tv_source_checks(tv)
-    print("evening out the sound", flush=True)
-    level_curve_checks()
-    even_sound_checks(env, tv, media)
+    print("processing the sound", flush=True)
+    clip = processing_checks(media)
+    serving_checks(tv, clip)
+    even_sound_checks(env, tv, media, clip)
     if "--desktop" in sys.argv:
         desktop_checks(env, tv)
     tv.close()

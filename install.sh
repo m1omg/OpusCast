@@ -30,7 +30,7 @@ command -v python3 >/dev/null || { echo "OpusCast needs Python 3 - install it wi
 mkdir -p "$APPDIR" "$BIN" "$(dirname "$DESKTOP")" "$(dirname "$ICON")"
 rm -rf "$APPDIR/__pycache__"
 install -m 644 "$SRC/opuscast_core.py" "$SRC/opuscast_media.py" "$SRC/opuscast_desktop.py" \
-  "$SRC/opuscast_intro.py" "$SRC/opuscast_i18n.py" "$APPDIR/"
+  "$SRC/opuscast_intro.py" "$SRC/opuscast_i18n.py" "$SRC/opuscast_sound.py" "$APPDIR/"
 install -m 755 "$SRC/opuscast" "$SRC/opuscast-gui" "$APPDIR/"
 install -m 644 "$SRC/data/$APP_ID.svg" "$ICON"
 ln -sf "$APPDIR/opuscast" "$BIN/opuscast"

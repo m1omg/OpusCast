@@ -252,7 +252,9 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         self.event_sids, self.last_caption_event, self.last_caption_cmd = {}, 0.0, 0.0
         self.events_pending = False  # a SUBSCRIBE is on its way
         self.worker = Worker(self._on_worker_error)
-        self.leveler = None  # evens out the sound (core.Leveler), made when first needed
+        # what's done to the sound on its way to the TV (opuscast_sound): evened out, equalized
+        self.sound = core.sound.Sound.from_config(self.cfg) if core.sound.have_ffmpeg() else core.sound.Sound()
+        self.sound_timer, self.sound_syncing = None, False
         self.preview = Preview(self._on_preview_error, self._swap_preview_widget)
         self._build_ui()
         self.poller = Poller(self._on_poll)
@@ -576,14 +578,85 @@ class OpusCastWindow(Gtk.ApplicationWindow):
                                      self.cfg.get("preview") and self.preview.ok, self._on_preview_toggled)
         self.intro_switch = toggle(_("Skynet intro"), _("Play the Skynet boot animation before each video"),
                                    self.cfg.get("intro") and intro.available()[0], self._on_intro_toggled)
-        self.even_switch = toggle(_("Even out the sound"),
-                                  _("Loud scenes quieter, quiet ones louder: OpusCast reads the loudness ahead and "
-                                    "rides the TV's volume (the file isn't changed or re-encoded)"),
-                                  self.cfg.get("even_sound") and core.Leveler.available(), self._on_even_toggled)
+        bar.pack_start(self._build_sound_button(), False, False, 0)
         hint = Gtk.Label(label=_("Keep OpusCast open while you watch"), xalign=1, ellipsize=Pango.EllipsizeMode.END)
         hint.get_style_context().add_class("dim-label")
         bar.pack_end(hint, True, True, 0)
         return bar
+
+    def _build_sound_button(self):
+        """The sound on its way to the TV, in a popover: evened out (Off, Light, Normal, Night), a
+        10-band equalizer with presets, and keeping surround sound for a soundbar."""
+        snd = core.sound
+        self.sound_button = Gtk.MenuButton(tooltip_text=_("Even out the sound, equalizer"), valign=Gtk.Align.CENTER)
+        inner = Gtk.Box(spacing=6)
+        inner.pack_start(Gtk.Image.new_from_icon_name("audio-speakers-symbolic", Gtk.IconSize.BUTTON), False, False, 0)
+        self.sound_label = Gtk.Label()
+        inner.pack_start(self.sound_label, False, False, 0)
+        inner.pack_start(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.BUTTON), False, False, 0)
+        self.sound_button.add(inner)
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=14)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        grid.attach(Gtk.Label(label=_("Even out the sound"), xalign=0), 0, 0, 1, 1)
+        self.level_combo = Gtk.ComboBoxText(hexpand=True)
+        for key, name in snd.level_names().items():
+            self.level_combo.append(key, name)
+        self.level_combo.set_tooltip_text(_("Loud scenes quieter, quiet ones louder. Light keeps more of the film's "
+                                            "range, Night is for watching quietly."))
+        grid.attach(self.level_combo, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label=_("Equalizer"), xalign=0), 0, 1, 1, 1)
+        self.eq_combo = Gtk.ComboBoxText(hexpand=True)
+        for key, name in snd.preset_names().items():
+            self.eq_combo.append(key, name)
+        grid.attach(self.eq_combo, 1, 1, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        bands = Gtk.Box(spacing=2, homogeneous=True)
+        self.eq_scales = []
+        for f in snd.BANDS:
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL, -snd.EQ_RANGE, snd.EQ_RANGE, 0.5)
+            scale.set_inverted(True)
+            scale.set_draw_value(False)
+            scale.add_mark(0, Gtk.PositionType.LEFT, None)
+            scale.set_size_request(-1, 130)
+            scale.connect("value-changed", self._on_eq_scale)
+            scale.connect("format-value", lambda _s, v: f"{v:+.1f} dB")
+            col.pack_start(scale, True, True, 0)
+            name = f"{f // 1000}k" if f >= 1000 else str(f)
+            lbl = Gtk.Label(label=name)
+            lbl.get_style_context().add_class("dim-label")
+            col.pack_start(lbl, False, False, 0)
+            bands.pack_start(col, True, True, 0)
+            self.eq_scales.append(scale)
+        bands.set_tooltip_text(_("Hz; each band up to 12 dB up or down"))
+        box.pack_start(bands, False, False, 0)
+        row = Gtk.Box(spacing=8)
+        self.surround_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        row.pack_start(self.surround_switch, False, False, 0)
+        row.pack_start(Gtk.Label(label=_("Keep surround sound"), xalign=0), False, False, 0)
+        row.set_tooltip_text(_("For a soundbar or receiver: 5.1 sound stays 5.1. Off: stereo with the voices "
+                               "forward, for the TV's own speakers."))
+        box.pack_start(row, False, False, 0)
+        note = Gtk.Label(label=_("Done to the sound only - the picture isn't re-encoded, and the TV's volume "
+                                 "stays yours."), xalign=0, wrap=True, max_width_chars=44)
+        note.get_style_context().add_class("dim-label")
+        box.pack_start(note, False, False, 0)
+        if not snd.have_ffmpeg():
+            grid.set_sensitive(False)
+            bands.set_sensitive(False)
+            row.set_sensitive(False)
+            missing = Gtk.Label(xalign=0, wrap=True, max_width_chars=44, selectable=True)
+            missing.set_text(_("Processing the sound needs ffmpeg. Install it with:") + "\n" + core.install_hint(["subs"]))
+            box.pack_start(missing, False, False, 0)
+        self._show_sound(self.sound)
+        self.level_combo.connect("changed", self._on_sound_changed)
+        self.eq_combo.connect("changed", self._on_eq_preset)
+        self.surround_switch.connect("notify::active", self._on_sound_changed)
+        box.show_all()
+        pop.add(box)
+        self.sound_button.set_popover(pop)
+        return self.sound_button
 
     def _build_device_popover(self):
         pop = Gtk.Popover()
@@ -1106,8 +1179,13 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         self.gen += 1
         entry, data = subtitle if subtitle else (None, None)
         if media is None:
+            processed = None
+            if kind == "movie" and self.sound.active:
+                processed, why = core.prepare_sound(path, self.sound, self.tv)
+                if why:
+                    self.show_info(_("The sound goes to the TV as it is: {why}").format(why=why), WARNING)
             try:
-                media = self.server.publish(path, data)
+                media = self.server.publish(path, data, processed=processed)
             except OSError as e:
                 self.show_info(_("Can't read that file: {error}").format(error=e), ERROR)
                 self.stack.set_visible_child_name("pick")
@@ -1140,7 +1218,6 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         if not self.event_sids and not self.events_pending:  # e.g. the TV didn't answer until it was allowed
             self._subscribe_events(self.tv)
         self._start_on_tv(self.session)
-        self._level_follow()
         GLib.timeout_add_seconds(15, self._check_fetched, gen)
         if kind == "movie" and subs is None:
             def find():
@@ -1356,8 +1433,9 @@ class OpusCastWindow(Gtk.ApplicationWindow):
                 if dur:
                     self.tv_dur = float(dur)
                 self.tv_state = state
-        if self.leveler:
-            self.leveler.saw(pos if current else None, current and state == "PLAYING" and s["seen_playing"])
+        if current and s["media"].get("sound_error") and not s.get("sound_error_shown"):
+            s["sound_error_shown"] = True
+            self.show_info(_("Processing the sound failed: {error}").format(error=s["media"]["sound_error"]), WARNING)
         if self.hold:
             target, since, limit = self.hold
             arrived = current and pos is not None and s["seen_playing"] and target - 2 <= pos <= target + 8
@@ -1372,7 +1450,8 @@ class OpusCastWindow(Gtk.ApplicationWindow):
             if self._follow_desktop(s, state, uri):
                 return False
         else:
-            finished = s["seen_playing"] and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours)
+            finished = s["seen_playing"] and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours) \
+                and not core.restarting(s["media"])
         if finished:
             # a song that stopped at its end: the next one (stopped half-way: the TV's Stop button)
             length = self.tv_dur or s["tags"].get("duration") or 0
@@ -1468,8 +1547,6 @@ class OpusCastWindow(Gtk.ApplicationWindow):
             return
         self.poller.active = False
         self.gen += 1
-        if self.leveler:
-            self.leveler.unfollow()  # the user's volume back on the TV
         if s["kind"] == "movie" and s["seen_playing"]:
             pos, dur = self.est_pos(), self.tv_dur
             watched = bool(dur) and (pos >= dur - 90 or pos >= dur * 0.95)
@@ -1639,10 +1716,12 @@ class OpusCastWindow(Gtk.ApplicationWindow):
             cover = media.song_cover(path, tags)
             art = self._pixbuf(data=cover[1], box=(280, 280)) if cover else None
             play, mime = path, None
-            if media.needs_mp3(tv, core.mime_of(path, "audio")):  # the TV doesn't list this format
-                GLib.idle_add(self._status_if, gen, _("Converting the song for the TV…"))
+            snd = self.sound
+            if media.needs_mp3(tv, core.mime_of(path, "audio"), snd):  # processed, or the TV doesn't list it
+                GLib.idle_add(self._status_if, gen, _("Getting the song ready…") if snd.active
+                              else _("Converting the song for the TV…"))
                 try:
-                    play, mime = media.to_mp3(path), "audio/mpeg"
+                    play, mime = media.to_mp3(path, sound=snd), "audio/mpeg"
                 except (core.TVError, OSError) as e:
                     GLib.idle_add(self._track_failed, gen, files, index, str(e))
                     return
@@ -1672,11 +1751,11 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         self.tracks_label.set_text(f"{index + 1} / {len(files)}")
         self._update_status()
         if index + 1 < len(files):  # have the next song ready (converted, if this TV needs that)
-            nxt, tv = files[index + 1], self.tv
+            nxt, tv, snd = files[index + 1], self.tv, self.sound
 
             def prepare_next():
-                if media.needs_mp3(tv, core.mime_of(nxt, "audio")):
-                    media.to_mp3(nxt)
+                if media.needs_mp3(tv, core.mime_of(nxt, "audio"), snd):
+                    media.to_mp3(nxt, sound=snd)
             threading.Thread(target=self._quietly, args=(prepare_next,), daemon=True).start()
         return False
 
@@ -1927,7 +2006,7 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         self._set_mode("desktop")
         self._show_player(_("Your desktop"), _("Choose what to show in the window that opens…") if wayland
                           else _("Starting the screen capture…"))
-        cast = desk.DesktopCast(even=self.even_switch.get_active(),
+        cast = desk.DesktopCast(even=self.sound,
                                 height=int(self.cfg.get("desk_height", 1080)), fps=int(self.cfg.get("desk_fps", 30)),
                                 sound=bool(self.cfg.get("desk_sound", True)),
                                 area=None if wayland else self._cast_area(),
@@ -2319,45 +2398,99 @@ class OpusCastWindow(Gtk.ApplicationWindow):
 
     def _send_volume(self, value):
         self.vol_timer = None
-        if self.leveler and self.leveler.active:
-            self.leveler.set_base(value)  # the level it evens out around
-        else:
-            self.worker.submit(self.tv.set_volume, value)
+        self.worker.submit(self.tv.set_volume, value)
         return False
 
     def _show_volume(self, volume):
-        """The TV's volume - or, while the sound is evened out, the user's own (the TV's follows the sound)."""
-        if self.leveler:
-            volume = self.leveler.observed(volume)
         self.setting_vol = True
         self.volume.set_value(volume / 100)
         self.setting_vol = False
 
-    # ------------------------------------------------------------ evening out the sound
+    # ------------------------------------------------------------ the sound
 
-    def _on_even_toggled(self, switch, _pspec):
-        on = switch.get_active()
-        if on and not core.Leveler.available():
-            switch.set_active(False)
-            self.show_info(_("Evening out the sound needs ffmpeg. Install it with:"), WARNING,
-                           selectable=core.install_hint(["subs"]))
+    def _show_sound(self, snd):
+        """Put these settings in the sound popover and on its button."""
+        self.sound_syncing = True
+        self.level_combo.set_active_id(snd.even)
+        self.eq_combo.set_active_id(snd.eq_preset())
+        for scale, g in zip(self.eq_scales, snd.eq):
+            scale.set_value(g)
+        self.surround_switch.set_active(snd.keep_surround)
+        self.sound_syncing = False
+        self._sound_label(snd)
+
+    def _sound_label(self, snd):
+        text = _("Sound") if snd.even == "off" else core.sound.level_names()[snd.even]
+        if any(snd.eq):
+            text += " · " + _("EQ")
+        self.sound_label.set_text(text)
+
+    def _sound_now(self):
+        return core.sound.Sound(self.level_combo.get_active_id() or "off", [sc.get_value() for sc in self.eq_scales],
+                                self.surround_switch.get_active())
+
+    def _on_eq_preset(self, combo):
+        if self.sound_syncing:
             return
-        self.cfg["even_sound"] = on
+        key = combo.get_active_id()
+        if key in core.sound.EQ_PRESETS:
+            self.sound_syncing = True
+            for scale, g in zip(self.eq_scales, core.sound.EQ_PRESETS[key]):
+                scale.set_value(g)
+            self.sound_syncing = False
+        self._on_sound_changed()
+
+    def _on_eq_scale(self, _scale):
+        if self.sound_syncing:
+            return
+        self.sound_syncing = True
+        self.eq_combo.set_active_id(self._sound_now().eq_preset())
+        self.sound_syncing = False
+        self._on_sound_changed()
+
+    def _on_sound_changed(self, *_args):
+        if self.sound_syncing:
+            return
+        self._sound_label(self._sound_now())
+        if self.sound_timer:
+            GLib.source_remove(self.sound_timer)
+        self.sound_timer = GLib.timeout_add(700, self._apply_sound)  # (sliders: once they've stopped moving)
+
+    def _apply_sound(self):
+        """Save the new sound settings and use them for what plays now."""
+        self.sound_timer = None
+        new, old = self._sound_now(), self.sound
+        if new == old:
+            return False
+        self.sound = new
+        new.to_config(self.cfg)
         self._save()
         s = self.session
-        if s and s["kind"] == "desktop" and s.get("cast"):
-            self.show_info(_("The desktop's sound is evened out from the next time you cast it."))
-        self._level_follow(self.est_pos() if s else None)
+        if not (s and self.tv):
+            return False
+        if s["kind"] == "movie":
+            media_obj = s["media"]
+            proc = media_obj.get("processed")
+            pos = self.est_pos()
+            if proc is not None and new.active:  # the stream again from here, with the new sound
+                proc["sound"] = new
+                self.hold = (pos, time.monotonic(), 15.0)
+                self.worker.submit(core.restart_processed, self.tv, self.server, media_obj, pos,
+                                   done=lambda _r: self.poller.wake.set())
+            elif proc is not None or new.active:  # processed from now on, or not any more
+                self._restart_sound(s)
+        elif s["kind"] == "music":
+            self.show_info(_("The songs sound like this from the next one on."))
+        elif s["kind"] == "desktop" and s.get("cast"):
+            self.show_info(_("The desktop's sound changes from the next time you cast it."))
+        return False
 
-    def _level_follow(self, start=None):
-        """Even out what plays now (videos and songs), or let go of the TV's volume."""
-        s = self.session
-        if s and self.tv and s["kind"] in ("movie", "music") and s["path"] and self.even_switch.get_active():
-            if self.leveler is None:
-                self.leveler = core.Leveler()
-            self.leveler.follow(self.tv, s["path"], s["start_at"] if start is None else start)
-        elif self.leveler:
-            self.leveler.unfollow()
+    def _restart_sound(self, s):
+        """Start the video again from here, as it is or with its sound processed, with its subtitle."""
+        entry = s["sub_entry"] if s.get("sub_on") else None
+        data = s["media"]["subs"].get(s["paths"].get(entry["id"])) if entry else None
+        self._start_session("movie", s["path"], self.est_pos(), subtitle=(entry, data) if data else None,
+                            subs_on=data is not None, subs=s["subs"])
 
     # ------------------------------------------------------------ preview
 
@@ -2518,11 +2651,7 @@ class OpusCastWindow(Gtk.ApplicationWindow):
         s, tv = self.session, self.tv
         sids = dict(self.event_sids)
 
-        lev = self.leveler
-
         def shutdown():
-            if lev:
-                lev.close(wait=True)  # the user's volume back on the TV
             if s:
                 self._quietly(tv.stop, timeout=2.5)
             for service, sid in sids.items():
