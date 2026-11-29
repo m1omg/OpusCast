@@ -617,15 +617,22 @@ def song_line(tags):
 _convert_lock = threading.Lock()
 
 
-def needs_mp3(tv, mime):
-    """True when the TV lists the formats it plays and this one isn't among them (and ffmpeg can help)."""
-    return bool(tv) and tv.accepts(mime) is False and mime != "audio/mpeg" and core.have("ffmpeg")
+def needs_mp3(tv, mime, sound=None):
+    """True when the song has to be made into an MP3 first: its sound is processed (sound active), or the
+    TV lists the formats it plays and this one isn't among them - and ffmpeg can do it."""
+    if not core.have("ffmpeg"):
+        return False
+    if sound is not None and sound.active:
+        return True
+    return bool(tv) and tv.accepts(mime) is False and mime != "audio/mpeg"
 
 
-def to_mp3(path, cancel=None):
-    """Convert a song to MP3 (320 kbit/s) in the cache; returns the MP3's path. Kept for next time."""
+def to_mp3(path, cancel=None, sound=None):
+    """Convert a song to MP3 (320 kbit/s) in the cache; returns the MP3's path. Kept for next time.
+    With sound (opuscast_sound.Sound) its sound is evened out and equalized on the way."""
     st = os.stat(path)
-    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+    how = sound.key() if sound is not None and sound.active else ""
+    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime_ns}|{how}".encode()).hexdigest()[:16]
     folder = os.path.join(core.CACHE_DIR, "music")
     out = os.path.join(folder, key + ".mp3")
     with _convert_lock:
@@ -634,9 +641,10 @@ def to_mp3(path, cancel=None):
         os.makedirs(folder, exist_ok=True)
         _trim_cache(folder)
         tmp = out + ".part"
-        proc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", path, "-map", "0:a:0", "-vn",
-                                 "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-f", "mp3", tmp],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        cmd = core.sound.song_command(path, sound, tmp) if how else \
+            ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", path, "-map", "0:a:0", "-vn",
+             "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-f", "mp3", tmp]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         while proc.poll() is None:
             try:
                 proc.wait(0.3)

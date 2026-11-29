@@ -397,22 +397,61 @@ SK = {
     "Nobody watched the desktop for 30 minutes, so OpusCast stopped sharing it.":
         "Plochu 30 minút nikto nesledoval, preto sa jej zdieľanie skončilo.",
     "Bring it back if the TV leaves": "Vrátiť plochu, keď ju televízor opustí",
-    # evening out the sound
+    # the sound: evened out, equalizer
     "Even out the sound": "Vyrovnať zvuk",
-    "Loud scenes quieter, quiet ones louder: OpusCast reads the loudness ahead and rides the TV's volume "
-    "(the file isn't changed or re-encoded)":
-        "Hlasné scény tichšie, tiché hlasnejšie: OpusCast vopred zistí hlasitosť a podľa nej mení hlasitosť "
-        "televízora (súbor sa nemení ani neprekóduje)",
-    "Evening out the sound needs ffmpeg.": "Na vyrovnanie zvuku treba ffmpeg.",
-    "Evening out the sound needs ffmpeg. Install it with:": "Na vyrovnanie zvuku treba ffmpeg. Nainštalujte ho:",
-    "Evening out the sound needs ffmpeg:": "Na vyrovnanie zvuku treba ffmpeg:",
-    "Evening out the sound: the TV's volume follows the loudness (set the volume as usual).":
-        "Zvuk sa vyrovnáva: hlasitosť televízora sa riadi hlasitosťou zvuku (hlasitosť nastavujte ako zvyčajne).",
-    "The desktop's sound is evened out from the next time you cast it.":
-        "Zvuk plochy sa bude vyrovnávať od ďalšieho zdieľania.",
-    "even out the sound: loud scenes quieter, quiet ones louder (nothing is re-encoded)":
-        "vyrovnať zvuk: hlasné scény tichšie, tiché hlasnejšie (nič sa neprekóduje)",
-    "ffmpeg can't read this file's sound": "ffmpeg nevie prečítať zvuk tohto súboru",
+    "Even out the sound, equalizer": "Vyrovnanie zvuku, ekvalizér",
+    "Loud scenes quieter, quiet ones louder. Light keeps more of the film's range, Night is for watching quietly.":
+        "Hlasné scény tichšie, tiché hlasnejšie. Mierne zachová viac z rozsahu filmu, Nočné je na tiché "
+        "pozeranie.",
+    "Light": "Mierne",
+    "Normal": "Normálne",
+    "Night": "Nočné",
+    "Equalizer": "Ekvalizér",
+    "EQ": "EQ",
+    "Sound": "Zvuk",
+    "Flat": "Rovný",
+    "Clear voices": "Zreteľné hlasy",
+    "Small TV speakers": "Malé reproduktory TV",
+    "More bass": "Viac basov",
+    "More treble": "Viac výšok",
+    "Custom": "Vlastný",
+    "Hz; each band up to 12 dB up or down": "Hz; každé pásmo najviac o 12 dB hore alebo dole",
+    "Keep surround sound": "Zachovať priestorový zvuk",
+    "For a soundbar or receiver: 5.1 sound stays 5.1. Off: stereo with the voices forward, for the TV's own "
+    "speakers.":
+        "Pre soundbar alebo receiver: zvuk 5.1 zostane 5.1. Vypnuté: stereo s hlasmi vpredu, pre vlastné "
+        "reproduktory televízora.",
+    "Done to the sound only - the picture isn't re-encoded, and the TV's volume stays yours.":
+        "Mení sa len zvuk – obraz sa neprekóduje a hlasitosť televízora zostáva vaša.",
+    "Processing the sound needs ffmpeg. Install it with:": "Na úpravu zvuku treba ffmpeg. Nainštalujte ho:",
+    "Processing the sound needs ffmpeg:": "Na úpravu zvuku treba ffmpeg:",
+    "processing the sound needs ffmpeg": "na úpravu zvuku treba ffmpeg",
+    "Processing the sound failed: {error}": "Úprava zvuku zlyhala: {error}",
+    "The sound goes to the TV as it is: {why}": "Zvuk ide do televízora bez úprav: {why}",
+    "ffmpeg can't read this file": "ffmpeg nevie prečítať tento súbor",
+    "this video has no sound": "toto video nemá zvuk",
+    "its picture format ({codec}) can't be sent this way": "jeho formát obrazu ({codec}) sa takto poslať nedá",
+    "The songs sound like this from the next one on.": "Takto budú skladby znieť od nasledujúcej.",
+    "The desktop's sound changes from the next time you cast it.": "Zvuk plochy sa zmení od ďalšieho zdieľania.",
+    "Getting the song ready…": "Pripravuje sa skladba…",
+    "Sound: {how}": "Zvuk: {how}",
+    "evened out ({level})": "vyrovnaný ({level})",
+    "equalizer: {preset}": "ekvalizér: {preset}",
+    "surround kept": "priestorový zvuk zachovaný",
+    "as it is": "bez úprav",
+    "even out the sound: loud scenes quieter, quiet ones louder - light, normal (without LEVEL) or night; the "
+    "picture isn't re-encoded":
+        "vyrovnať zvuk: hlasné scény tichšie, tiché hlasnejšie – light (mierne), normal (bez LEVEL) alebo night "
+        "(nočné); obraz sa neprekóduje",
+    "equalizer: flat, dialogue, small (TV speakers), bass, treble, or ten dB values for 31 Hz to 16 kHz, e.g. "
+    "0,0,-2,0,0,1,3,3,1,0":
+        "ekvalizér: flat (rovný), dialogue (hlasy), small (malé reproduktory TV), bass, treble alebo desať hodnôt "
+        "v dB pre 31 Hz až 16 kHz, napr. 0,0,-2,0,0,1,3,3,1,0",
+    "keep surround sound (a soundbar or receiver) instead of stereo with the voices forward":
+        "zachovať priestorový zvuk (soundbar alebo receiver) namiesto sterea s hlasmi vpredu",
+    "--eq takes a preset ({names}) or ten dB values separated by commas":
+        "--eq berie predvoľbu ({names}) alebo desať hodnôt v dB oddelených čiarkami",
+    "--even-sound takes light, normal, night or off": "--even-sound berie light, normal, night alebo off",
     "with even sound": "s vyrovnaným zvukom",
     "If the TV leaves the desktop (Back, another source…), OpusCast shows it there again after a few seconds. "
     "Leave it again right away to keep it off.":

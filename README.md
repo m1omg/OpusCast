@@ -22,12 +22,15 @@ No apps on the TV, no servers to set up. OpusCast hands the file to the TV over 
   the window (Enter in the command line). With *Bring it back if the TV leaves* (desktop options,
   `--bring-back`) it comes back by itself; leave it again right away and it stays off. Only the TV you
   share to sees your desktop there, and nobody watching for 30 minutes ends sharing.
-- **Even out the sound:** loud scenes quieter, quiet ones a little louder, without touching the file.
-  OpusCast reads the sound's loudness ahead on the PC (ffmpeg decodes it; nothing is re-encoded) and
-  rides the TV's own volume: down a moment before an explosion, slowly back up after it. Set the volume
-  as usual, here or on the TV remote, and that's the level it evens out around (and it's back on the TV
-  when you stop). Videos and music; for the desktop, its sound goes through a compressor instead
-  (`--even-sound` in the command line).
+- **Even out the sound, and an equalizer** (the *Sound* button): loud scenes quieter, quiet ones louder,
+  done to the sound itself on its way to the TV. The picture is copied as it is (nothing re-encoded, no
+  quality lost); only the sound goes through ffmpeg: a leveler that looks a few seconds ahead and brings
+  each scene to the same level, a compressor for explosions and shots, and a limiter so nothing clips.
+  *Light*, *Normal* or *Night* (for watching quietly), a 10-band equalizer with presets (*Clear voices*,
+  *Small TV speakers*, …), and films with 5.1 sound become stereo with the voices forward, unless you
+  keep surround for a soundbar. The TV's volume stays yours. Seeking works as usual (the TV asks
+  for the video from a new point in time). Videos and music; the desktop gets it too, half a second
+  behind. Command line: `--even-sound [light|normal|night]`, `--eq dialogue`, `--keep-surround`.
 - **Picks up where you left off.** Recent videos remember their position and their subtitles.
 - **Subtitles from the PC:** subtitle files next to the video and text subtitles inside it.
   Switch them or turn them off while the movie plays; on Samsung TVs this happens instantly.

@@ -82,8 +82,8 @@ class FakeTV:
                 else:
                     data = r.read()
                 entry = {"t": self.t(), "name": uri.rsplit("/", 1)[-1], "type": ctype, "bytes": len(data),
-                         "head": data[:4].hex()}
-                if kind == "live":
+                         "head": data[:4].hex(), "kind": kind}
+                if kind in ("live", "processed"):
                     entry["ts"] = len(data) > 1000 and all(data[i] == 0x47 for i in range(0, len(data) - 188, 188))
                 self.fetched.append(entry)
                 while kind == "live" and showing() and r.read(65536):
@@ -215,7 +215,9 @@ class _Handler(BaseHTTPRequestHandler):
             meta = html.unescape(re.search(r"<CurrentURIMetaData>(.*)</CurrentURIMetaData>", body, re.S).group(1))
             cls = re.search(r"<upnp:class>([^<]*)", meta).group(1)
             kind = {"object.item.audioItem.musicTrack": "audio", "object.item.imageItem.photo": "image"}.get(cls, "video")
-            if uri.endswith(".ts"):
+            if "DLNA.ORG_OP=10" in meta:
+                kind = "processed"  # a video with its sound processed on the way: read whole, seeks by time
+            elif uri.endswith(".ts"):
                 kind = "live"
             st.update(uri=uri, state="STOPPED", busy=True, kind=kind, dur=tv.song_seconds, gen=st["gen"] + 1,
                       left=False)

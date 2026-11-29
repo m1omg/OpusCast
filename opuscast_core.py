@@ -35,14 +35,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from opuscast_i18n import _  # noqa: E402
+import opuscast_sound as sound  # noqa: E402
 
 APP_NAME = "OpusCast"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 APP_ID = "io.github.m1omg.OpusCast"
 DEFAULT_PORT = 8765
 RENDERER = "urn:schemas-upnp-org:device:MediaRenderer:1"
 DLNA_FEATURES = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 LIVE_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"  # no seeking
+# a video with its sound processed as it plays: the TV seeks by time (TimeSeekRange), not by bytes
+PROCESSED_FEATURES = "DLNA.ORG_OP=10;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 MIME = {
     ".mkv": "video/x-mkv", ".mp4": "video/mp4", ".m4v": "video/mp4",
     ".mov": "video/quicktime", ".avi": "video/x-msvideo", ".webm": "video/webm",
@@ -191,6 +194,61 @@ def pick_mime(mime, sink):
         if alias.lower() in sink:
             return sink[alias.lower()]
     return mime
+
+
+_OFFSET = re.compile(r"[?&]oc_t=([0-9]+(?:\.[0-9]+)?)")
+
+
+def uri_offset(uri):
+    """Where in the video a URL of OpusCast's starts (seconds; 0 for the whole file)."""
+    m = _OFFSET.search(uri or "")
+    return float(m.group(1)) if m else 0.0
+
+
+def npt(seconds):
+    """DLNA's normal play time, H:MM:SS.sss."""
+    return didl_time(seconds)
+
+
+def parse_npt(text):
+    """Seconds from an npt time (123.4 or 0:02:03.400), None if it isn't one."""
+    text = (text or "").strip()
+    try:
+        if ":" in text:
+            h, m, sec = text.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+        return float(text)
+    except ValueError:
+        return None
+
+
+_SRT_TIME = re.compile(rb"(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
+
+
+def shift_srt(data, seconds):
+    """SRT bytes with every time seconds earlier (for a video sent from part-way through, which the TV
+    counts from 0); cues that are over by then are left out."""
+    if not seconds:
+        return data
+    def stamp(m):
+        ms = (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) * 1000 + int(m.group(4).ljust(3, b"0"))
+        ms = max(0, ms - int(round(seconds * 1000)))
+        return b"%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+    out, n = [], 0
+    for block in re.split(rb"\r?\n\r?\n", data.replace(b"\r\n", b"\n")):
+        lines = block.strip(b"\n").split(b"\n")
+        timing = next((i for i, line in enumerate(lines) if b"-->" in line), None)
+        if timing is None:
+            continue
+        times = _SRT_TIME.findall(lines[timing])
+        if len(times) >= 2:
+            h, m, sec, ms = times[1]
+            end = int(h) * 3600 + int(m) * 60 + int(sec) + int(ms.ljust(3, b"0")) / 1000
+            if end <= seconds:
+                continue
+        n += 1
+        out.append(b"%d\n%s\n%s" % (n, _SRT_TIME.sub(stamp, lines[timing]), b"\n".join(lines[timing + 1:])))
+    return b"\n\n".join(out) + b"\n" if out else BLANK_SRT
 
 
 def didl_time(seconds):
@@ -345,6 +403,7 @@ class TV:
         self.services = info["services"]
         self._actions = {}
         self._sink = None
+        self.media_seek = None  # set by play_media for a video whose sound is processed: seeks go there
 
     def __repr__(self):
         return f"TV({self.name!r} at {self.host})"
@@ -429,6 +488,14 @@ class TV:
         self.soap("AVTransport", "Stop", [("InstanceID", 0)], timeout=timeout)
 
     def seek(self, seconds):
+        hook = self.media_seek
+        if hook is not None:
+            hook(seconds)
+            return
+        self.seek_raw(seconds)
+
+    def seek_raw(self, seconds):
+        """The plain AVTransport Seek (REL_TIME, or ABS_TIME for TVs that only take that)."""
         s = max(0, int(seconds))
         target = f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
         try:
@@ -447,7 +514,12 @@ class TV:
     def position(self):
         """(position, duration, current URI) - times in seconds or None."""
         r = self.soap("AVTransport", "GetPositionInfo", [("InstanceID", 0)], timeout=4)
-        return parse_time(_tag(r, "RelTime")), parse_time(_tag(r, "TrackDuration")), _tag(r, "TrackURI")
+        pos, dur, uri = parse_time(_tag(r, "RelTime")), parse_time(_tag(r, "TrackDuration")), _tag(r, "TrackURI")
+        offset = uri_offset(uri)
+        if offset:  # a processed video sent from part-way through: the TV counts from there
+            pos = None if pos is None else pos + offset
+            dur = None if not dur else dur + offset
+        return pos, dur, uri
 
     # volume, 0-100
     def get_volume(self):
@@ -1067,6 +1139,8 @@ class _Handler(BaseHTTPRequestHandler):
         if media and (path in media["subs"] or path in media["extras"]):
             mime, data = ("text/srt; charset=utf-8", media["subs"][path]) if path in media["subs"] \
                 else media["extras"][path]
+            if path in media["subs"] and path != media["blank_path"]:
+                data = shift_srt(data, uri_offset(self.path))
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
@@ -1084,6 +1158,9 @@ class _Handler(BaseHTTPRequestHandler):
         transfer = self.headers.get("transferMode.dlna.org") or media["transfer"]
         if media["live"] is not None:
             self._serve_live(media, mime, transfer, send_body)
+            return
+        if media.get("processed"):
+            self._serve_processed(media, mime, transfer, send_body)
             return
         size = media["size"]
         try:
@@ -1122,6 +1199,71 @@ class _Handler(BaseHTTPRequestHandler):
                 self.connection.sendfile(f, offset=start, count=end - start + 1)
         except OSError:
             pass
+
+    def _serve_processed(self, media, mime, transfer, send_body):
+        """A video with its sound processed on the way (opuscast_sound): ffmpeg copies the picture and
+        does the sound from where the TV asks - the URL's own start (?oc_t=) plus a TimeSeekRange the TV
+        sends when it seeks. Its length isn't known ahead, so it goes out chunked."""
+        proc = media["processed"]
+        base = uri_offset(self.path)
+        duration = proc["info"].get("duration") or 0
+        wanted = self.headers.get("TimeSeekRange.dlna.org") or ""
+        rel = None
+        if wanted.lower().startswith("npt="):
+            rel = parse_npt(wanted[4:].split("-")[0])
+        start = base
+        if rel is not None and rel > 0.5:
+            start = sound.keyframe_at_or_before(proc["path"], base + rel, proc["info"])
+        if rel is not None:
+            with media["caption_lock"]:
+                media["seek_requests"] += 1
+        chunked = self.request_version == "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("transferMode.dlna.org", transfer)
+        self.send_header("contentFeatures.dlna.org", media["features"])
+        if duration:
+            left = max(0.0, duration - base)
+            if rel is not None:
+                self.send_header("TimeSeekRange.dlna.org", f"npt={npt(start - base)}-{npt(left)}/{npt(left)}")
+            if self.headers.get("getAvailableSeekRange.dlna.org"):
+                self.send_header("availableSeekRange.dlna.org", f"0 npt=0:00:00.000-{npt(left)}")
+            if self.headers.get("getMediaInfo.sec"):
+                self.send_header("MediaInfo.sec", f"SEC_Duration={int(left * 1000)};")
+        if self.headers.get("getCaptionInfo.sec") and media.get("sub_path"):
+            here = self.connection.getsockname()[0]
+            q = f"?oc_t={base:g}" if base else ""
+            self.send_header("CaptionInfo.sec", f"http://{here}:{self.server.server_address[1]}{media['sub_path']}{q}")
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if not send_body:
+            return
+        try:
+            stream = sound.Stream(sound.stream_command(proc["path"], proc["info"], proc["sound"], start,
+                                                       proc["container"]))
+        except OSError as e:
+            media["sound_error"] = str(e)
+            return
+        sent = 0
+        try:
+            while True:
+                data = stream.read()
+                if not data:
+                    break
+                sent += len(data)
+                self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data) if chunked else data)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass  # the TV hung up (seeking, stopped, buffered enough for now)
+        finally:
+            stream.close()
+            if not sent and stream.proc.returncode not in (0, None, -9) and stream.errors:
+                media["sound_error"] = stream.errors[-1]
 
     def _serve_live(self, media, mime, transfer, send_body):
         """A stream with no end and no length: chunked for HTTP/1.1 TVs, until the connection closes for
@@ -1212,11 +1354,19 @@ class MediaServer:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def publish(self, path=None, subtitle=None, *, kind=None, data=None, mime=None, title=None, live=None,
-                features=None, meta=None):
+                features=None, meta=None, processed=None):
         """Serve one thing to the TV: a file, bytes (a converted photo) or a live stream (the desktop).
-        A video can come with a subtitle (SRT bytes) announced to the TV with it."""
+        A video can come with a subtitle (SRT bytes) announced to the TV with it, and with its sound
+        processed on the way (processed: from prepare_sound)."""
         token = secrets.token_hex(4)
-        if live is not None:
+        if processed is not None:
+            kind, mime, size = "video", processed["mime"], None
+            ext = ".ts" if processed["container"] == "mpegts" else ".mkv"
+            features = PROCESSED_FEATURES
+            meta = dict(meta or {})
+            if processed["info"].get("duration"):
+                meta.setdefault("duration", processed["info"]["duration"])
+        elif live is not None:
             kind, mime, size, ext = kind or "video", mime or "video/mpeg", None, ".ts"
             features = features or LIVE_FEATURES
         else:
@@ -1235,6 +1385,7 @@ class MediaServer:
             "url_path": f"/media/{token}{ext}", "meta": dict(meta or {}),
             "sub_path": None, "blank_path": f"/media/{token}-off.srt", "subs": {}, "extras": {},
             "requested": threading.Event(),
+            "processed": processed, "offset": 0.0, "seek_requests": 0, "sound_error": None,
             # subtitle commands: a counter so a pending resend knows it's out of date, when the last went out
             "caption_lock": threading.Lock(), "caption_seq": 0, "caption_sent": 0.0,
         }
@@ -1264,10 +1415,16 @@ class MediaServer:
         return f"http://{local_ip_towards(tv_host)}:{self.port}{path}"
 
     def url(self, media, tv_host):
-        return self.url_for(tv_host, media["url_path"])
+        offset = media.get("offset")
+        return self.url_for(tv_host, media["url_path"] + (f"?oc_t={offset:g}" if offset else ""))
 
     def sub_url(self, media, tv_host):
-        return self.url_for(tv_host, media["sub_path"]) if media.get("sub_path") else None
+        return self.caption_url(media, tv_host, media["sub_path"]) if media.get("sub_path") else None
+
+    def caption_url(self, media, tv_host, path):
+        """A subtitle file's URL, its times shifted to match a video sent from part-way through."""
+        offset = media.get("offset") if path != media["blank_path"] else 0
+        return self.url_for(tv_host, path + (f"?oc_t={offset:g}" if offset else ""))
 
     def event_url(self, tv_host, service):
         return f"http://{local_ip_towards(tv_host)}:{self.port}/events/{service}"
@@ -1891,7 +2048,8 @@ def show_subtitle(tv, server, media, path=None):
 
 
 def _send_caption(tv, server, media, path):
-    tv.show_caption(server.url(media, tv.host), server.url_for(tv.host, path or media["blank_path"]),
+    media["caption_path"] = path
+    tv.show_caption(server.url(media, tv.host), server.caption_url(media, tv.host, path or media["blank_path"]),
                     media["title"])
     media["caption_sent"] = time.monotonic()
 
@@ -1961,11 +2119,23 @@ def play_media(tv, server, media, start_at=0, wait=20.0, subs_on=False):
     """Hand published media to the TV and start it, optionally resuming at start_at seconds
     and switching its subtitle on. Returns the show_subtitle() result, or None without subtitles."""
     media["tv_mime"] = mime = tv.pick_mime(media["mime"])
+    proc = media.get("processed")
+    tv.media_seek = None
+    seek_to = start_at
+    if proc is not None:
+        # no seeking after it starts: the stream itself starts there (on the keyframe, so the TV's clock
+        # and the subtitles going by it match the picture), and seeks go through seek_processed
+        media["offset"] = sound.keyframe_at_or_before(proc["path"], start_at, proc["info"]) \
+            if start_at and start_at > 1 else 0.0
+        seek_to = 0
+        tv.media_seek = lambda t, tv=tv: seek_processed(tv, server, media, t)
     url = server.url(media, tv.host)
     sub = server.sub_url(media, tv.host) if media["kind"] == "video" else None
     meta = dict(media["meta"])
     if meta.get("cover_path"):
         meta["cover_url"] = server.url_for(tv.host, meta["cover_path"])
+    if media.get("offset") and meta.get("duration"):
+        meta["duration"] = max(1.0, meta["duration"] - media["offset"])
     try:
         tv.stop()
     except TVError:
@@ -1976,14 +2146,15 @@ def play_media(tv, server, media, start_at=0, wait=20.0, subs_on=False):
     if media["kind"] == "image" or media["live"] is not None:
         return None
     playing = False
-    if (start_at and start_at > 1) or (sub and subs_on):
+    start_at = seek_to if proc is None else start_at
+    if (seek_to and seek_to > 1) or (sub and subs_on):
         deadline = time.time() + wait
         while time.time() < deadline:
             try:
                 if tv.state() == "PLAYING":
                     playing = True
-                    if start_at and start_at > 1:
-                        tv.seek(start_at)
+                    if seek_to and seek_to > 1:
+                        tv.seek(seek_to)
                     break
             except TVError:
                 pass  # not ready yet
@@ -2079,349 +2250,72 @@ class ShareWatch:
         self.sent_at, self.away = None, True
 
 
-# ---------------------------------------------------------------- evening out the sound
+# ---------------------------------------------------------------- processing the sound
 
-class LevelCurve:
-    """How much quieter or louder the TV should be at a moment of a programme, from its loudness read
-    ahead (EBU R128 momentary loudness, one value per 0.1 s). Loud moments above the programme's own
-    level are turned down 3:1, long quiet passages up a little (at most 6 dB); silence doesn't count.
-    The volume goes down a moment before something loud starts (the loudness is known ahead) and comes
-    back up slowly. The same rules as Leveler.kt on Android."""
-
-    STEP = 0.1  # s per loudness value
-    THRESHOLD = 2.0  # LU above the programme's level before it's turned down
-    RATIO = 3.0
-    QUIET = -10.0  # LU under the programme's level: turned up
-    LIFT = 0.5  # dB up per LU quieter than that
-    BOOST = 6.0  # dB up at most
-    CUT = 18.0  # dB down at most
-    SILENCE = -60.0  # LUFS: pauses don't count
-    LOOKAHEAD = 1.2  # s: down already this long before a loud moment (the TV and its clock lag)
-    LOOKBACK = 0.6  # s
-    RELEASE = 2.5  # dB per second back up
-
-    def __init__(self):
-        self.loud = {}  # index (time / STEP) -> momentary loudness, LUFS
-        self.hist = {}  # loudness in 0.5 LU bins -> count, for the programme's level
-        self.level = None
-        self._counted = 0
-        self.gain = 0.0
-
-    def add(self, t, lufs):
-        """Momentary loudness at t seconds (the middle of its 0.4 s window)."""
-        i = round(t / self.STEP)
-        if i in self.loud:
-            return
-        self.loud[i] = lufs
-        if lufs > self.SILENCE:
-            b = round(lufs * 2)
-            self.hist[b] = self.hist.get(b, 0) + 1
-            self._counted += 1
-            if self._counted < 200 or self._counted % 50 == 0:
-                self.level = self._level()
-
-    def _level(self):
-        """The programme's own level: the median loudness of what isn't silence - mostly speech in a film,
-        and not pulled up by its loud scenes."""
-        total = sum(c for b, c in self.hist.items() if b / 2 > self.SILENCE)
-        if total < 20:
-            return None
-        half = total / 2
-        for b in sorted(self.hist):
-            if b / 2 <= self.SILENCE:
-                continue
-            half -= self.hist[b]
-            if half <= 0:
-                return b / 2
-        return None
-
-    def covers(self, t):
-        return round(t / self.STEP) in self.loud
-
-    def curve(self, rel):
-        """dB for loudness rel LU above (+) or under (-) the programme's level."""
-        if rel > self.THRESHOLD:
-            return -min(self.CUT, (rel - self.THRESHOLD) * (1 - 1 / self.RATIO))
-        if rel < self.QUIET:
-            return min(self.BOOST, (self.QUIET - rel) * self.LIFT)
-        return 0.0
-
-    def target(self, pos):
-        """dB wanted at pos seconds, None when nothing around it is known (yet)."""
-        if self.level is None:
-            return None
-        lo, hi = round((pos - self.LOOKBACK) / self.STEP), round((pos + self.LOOKAHEAD) / self.STEP)
-        gains = [self.curve(v - self.level) for v in (self.loud.get(i) for i in range(lo, hi + 1))
-                 if v is not None and v > self.SILENCE]
-        return min(gains) if gains else None
-
-    def step(self, pos, dt):
-        """Moves self.gain towards the target at pos, dt seconds after the last step: down at once (the
-        look-ahead already started it early), up at RELEASE dB a second. Returns the gain."""
-        want = self.target(pos)
-        if want is None:
-            want = 0.0 if self.gain > 0 else self.gain  # unknown: no boost, hold a cut
-        if want < self.gain:
-            self.gain = want
-        else:
-            self.gain = min(want, self.gain + self.RELEASE * max(0.0, dt))
-        return self.gain
+def prepare_sound(path, settings, tv=None):
+    """What publish(processed=...) needs to send this video with its sound processed (opuscast_sound),
+    or (None, why not) - then it goes to the TV as it is."""
+    if settings is None or not settings.active:
+        return None, None
+    if not sound.have_ffmpeg():
+        return None, _("processing the sound needs ffmpeg")
+    info = sound.probe(path)
+    if not info:
+        return None, _("ffmpeg can't read this file")
+    if not info["audio"]:
+        return None, _("this video has no sound")
+    how = sound.container_for(info, tv.accepts if tv is not None else None)
+    if how is None:
+        return None, _("its picture format ({codec}) can't be sent this way").format(codec=info["video"] or "?")
+    return {"path": path, "info": info, "sound": settings, "container": how[0], "mime": how[1]}, None
 
 
-def volume_for(base, gain):
-    """The TV's volume for the user's volume base changed by gain dB. TV volume steps follow the ear,
-    roughly: 10 dB is twice (or half) the number."""
-    if not base:
-        return 0
-    return max(1, min(100, round(base * 2 ** (gain / 10))))
-
-
-_LOUD_LINE = re.compile(r"\bt:\s*([0-9.]+)\s.*?\bM:\s*(-?[0-9.]+)")
-
-
-class Leveler:
-    """Evens out the sound of what the TV plays without touching the file: ffmpeg reads the sound's
-    loudness here, well ahead of the TV (it decodes it and nothing more - nothing is re-encoded or sent),
-    and OpusCast turns the TV's own volume down a moment before loud scenes and a little up in quiet
-    ones (LevelCurve). The user's volume stays the user's: what they set (here or on the remote) is the
-    level everything is measured from, and it's back on the TV when the leveler lets go.
-
-    The window or the command line tells it what plays (follow / unfollow), where the TV is (saw: the
-    position as the TV reports it) and the volume the TV reports (observed: returns the user's volume to
-    show). Its own thread sends the volume, at most twice a second."""
-
-    TICK = 0.2
-    MIN_GAP = 0.5  # s between volume commands
-    OWN = 4.0  # s: a volume the TV reports this soon after we set it is ours
-
-    def __init__(self, tv=None):
-        self.tv, self.base = tv, None
-        self.path = None
-        self.curve = LevelCurve()
-        self.lock = threading.Lock()
-        self.wake = threading.Event()
-        self.proc = None
-        self.gen = 0
-        self.span = None  # (start, last analysed, running) of the analysis now
-        self.ended_at = None  # the analysis reached the end of the file here
-        self.seen = None  # (position, monotonic time, playing)
-        self.sent = []  # [(volume, monotonic time)]
-        self.sent_volume = None
-        self.last_send = 0.0
-        self.force = False
-        self.closed = False
-        self.error = None
-        threading.Thread(target=self._run, daemon=True, name="opuscast-leveler").start()
-
-    @staticmethod
-    def available():
-        return have("ffmpeg")
-
-    @property
-    def active(self):
-        return self.path is not None
-
-    # ---- what the window says
-    def follow(self, tv, path, start=0.0):
-        """Even out this file's sound from start seconds on (a new video or song)."""
-        with self.lock:
-            self._stop_analysis()
-            if tv is not self.tv:
-                old, base, gain = self.tv, self.base, self.curve.gain
-                if old is not None and base is not None and volume_for(base, gain) != base:
-                    threading.Thread(target=self._quietly_set, args=(old, base), daemon=True).start()
-                self.tv, self.base, self.sent_volume = tv, None, None
-            self.path, self.curve, self.seen, self.ended_at, self.error = path, LevelCurve(), None, None, None
-            self.force = True
-            self._analyse(max(0.0, float(start)))
-        self.wake.set()
-
-    def unfollow(self):
-        """Nothing to even out (stopped, a photo...): the user's volume goes back on the TV."""
-        with self.lock:
-            self._stop_analysis()
-            self.path = None
-            self.curve = LevelCurve()
-            self.force = True
-        self.wake.set()
-
-    def saw(self, pos, playing):
-        """The TV's position (seconds, None if it didn't say) and whether it's playing this."""
-        with self.lock:
-            now = time.monotonic()
-            if pos is None:
-                self.seen = None if not playing else self.seen
-                return
-            est = self._position(now)
-            pos = float(pos)
-            if playing and est is not None and 0 <= est - pos < 1.3:
-                pos = est  # TVs report whole seconds: keep the finer estimate
-            elif pos == int(pos) and playing:
-                pos += 0.5
-            self.seen = (pos, now, playing)
-
-    def observed(self, volume):
-        """The volume the TV reports. Returns the user's volume (what to show)."""
-        if volume is None:
-            return self.base
-        with self.lock:
-            now = time.monotonic()
-            self.sent = [(v, t) for v, t in self.sent if now - t < self.OWN]
-            if self.base is None:
-                self.base = volume
-            elif volume != self.sent_volume and all(volume != v for v, _t in self.sent):
-                # changed on the remote: that's the user's volume now, as it would be without the leveler
-                self.base = max(0, min(100, round(volume / 2 ** (self.curve.gain / 10))))
-                self.sent_volume = volume
-            return self.base
-
-    def set_base(self, volume):
-        """The user set this volume here."""
-        with self.lock:
-            self.base = max(0, min(100, int(volume)))
-            self.force = True
-        self.wake.set()
-
-    def close(self, restore=True, wait=False):
-        """Stop; with restore, the user's volume goes back on the TV (wait: before this returns)."""
-        with self.lock:
-            self._stop_analysis()
-            self.closed = True
-            tv, base, sent = self.tv, self.base, self.sent_volume
-        self.wake.set()
-        if restore and tv is not None and base is not None and sent != base:
-            if wait:
-                self._quietly_set(tv, base)
-            else:
-                threading.Thread(target=self._quietly_set, args=(tv, base), daemon=True).start()
-
-    @staticmethod
-    def _quietly_set(tv, volume):
+def seek_processed(tv, server, media, t):
+    """Seek a video whose sound is processed. The TV is asked first (it fetches the video again from
+    there - a TimeSeekRange); a TV that doesn't is sent the video again from that point."""
+    proc = media["processed"]
+    duration = proc["info"].get("duration") or 0
+    t = max(0.0, min(float(t), duration - 2 if duration > 4 else float(t)))
+    if server.httpd.media is not media:
+        tv.seek_raw(t)
+        return
+    base = media["offset"]
+    if t >= base:
+        asked = media["seek_requests"]
         try:
-            tv.set_volume(volume)
-        except TVError:
-            pass
+            was = tv.position()[0]
+            tv.seek_raw(t - base)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                if media["seek_requests"] != asked:
+                    return  # the TV took it from there
+            pos = tv.position()[0]
+            if pos is not None and abs(pos - t) < 3 and (was is None or abs(was - t) > 6):
+                return  # it was still in what the TV had buffered
+        except TVError as e:
+            if e.code is None:
+                raise  # no answer at all
+    restart_processed(tv, server, media, t)
 
-    # ---- inside
-    def _position(self, now):
-        if not self.seen:
-            return None
-        pos, at, playing = self.seen
-        return pos + min(now - at, 2.0) if playing else pos
 
-    def _analyse(self, start):
-        """ffmpeg's loudness meter over the file's (first) sound track from start on, as fast as it goes."""
-        self.gen += 1
-        gen, path, curve = self.gen, self.path, self.curve
-        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-ss", f"{start:.3f}",
-               "-i", path, "-map", "0:a:0", "-vn", "-sn", "-dn", "-af", "aresample=24000,ebur128=framelog=info",
-               "-f", "null", "-"]
-        kw = {}
-        if sys.platform == "win32":
-            kw["creationflags"] = 0x08004000  # no console window, below normal priority
-        elif have("nice"):
-            cmd = ["nice", "-n", "10", *cmd]
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1, **kw)
-        except OSError as e:
-            self.error = str(e)
-            return
-        self.proc, self.span = proc, (start, start, True)
+def restart_processed(tv, server, media, t):
+    """Send a processed video again from t seconds (also when its sound settings changed), with the
+    subtitle that was on."""
+    caption = media.get("caption_path")
+    if caption:
+        media["sub_path"] = caption
+    media["restarting"] = time.monotonic()
+    try:
+        play_media(tv, server, media, start_at=max(t, 1.01), subs_on=bool(caption))
+    finally:
+        media["restarting"] = time.monotonic()  # (the TV takes a moment more to play it)
 
-        def read():
-            last = start
-            for line in proc.stderr:
-                m = _LOUD_LINE.search(line)
-                if not m:
-                    continue
-                t = start + float(m.group(1)) - 0.2  # the middle of the 0.4 s window
-                with self.lock:
-                    if gen != self.gen:
-                        break
-                    curve.add(t, float(m.group(2)))
-                    last = t
-                    self.span = (start, t, True)
-            proc.wait()
-            with self.lock:
-                if gen == self.gen:
-                    self.span = (start, last, False)
-                    if proc.returncode == 0:
-                        self.ended_at = last
-                    elif last <= start:
-                        self.error = _("ffmpeg can't read this file's sound")
-        threading.Thread(target=read, daemon=True, name="opuscast-loudness").start()
 
-    def _stop_analysis(self):
-        self.gen += 1
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
-        self.proc, self.span = None, None
-
-    def _needs_analysis(self, pos):
-        """A seek outside what's read: read from there."""
-        if self.curve.covers(pos) or self.curve.covers(pos + 1) or self.error:
-            return False
-        if self.ended_at is not None and pos >= self.ended_at - 1:
-            return False  # past the end of the sound
-        if self.span:
-            start, last, running = self.span
-            if running and start - 1 <= pos and last < pos + 60:
-                return False  # it gets there in a moment
-        return True
-
-    def _run(self):
-        last = time.monotonic()
-        while True:
-            self.wake.wait(self.TICK)
-            self.wake.clear()
-            send = None
-            with self.lock:
-                if self.closed:
-                    return
-                now = time.monotonic()
-                dt, last = now - last, now
-                tv = self.tv
-                if tv is None:
-                    continue
-                need_base = self.base is None
-            if need_base:
-                try:
-                    v = tv.get_volume()
-                except TVError:
-                    v = None
-                with self.lock:
-                    if self.base is None and tv is self.tv and v is not None:
-                        self.base = self.sent_volume = v
-                if v is None:
-                    time.sleep(1)
-                    continue
-            with self.lock:
-                if self.closed or tv is not self.tv:
-                    continue
-                pos = self._position(now)
-                playing = bool(self.seen and self.seen[2])
-                if not self.active:
-                    self.curve.gain = 0.0
-                elif pos is not None and playing:
-                    if self._needs_analysis(pos):
-                        self._analyse(max(0.0, pos - 1))
-                    self.curve.step(pos, dt)
-                want = volume_for(self.base, self.curve.gain)
-                if want != self.sent_volume and (self.force or now - self.last_send >= self.MIN_GAP):
-                    send = want
-                    self.sent_volume, self.last_send = want, now
-                    self.sent.append((want, now))
-                self.force = False
-            if send is not None:
-                try:
-                    tv.set_volume(send)
-                except TVError:
-                    with self.lock:
-                        self.sent_volume = None  # try again next time
+def restarting(media, grace=10.0):
+    """Is OpusCast sending this video to the TV again just now (a seek or new sound settings)? Then the
+    TV stopping it for a moment doesn't mean the viewer stopped it."""
+    return time.monotonic() - (media.get("restarting") or -1e9) < grace
 
 
 def start_playback(tv, server, path, start_at=0, subtitle=None, subs_on=False):

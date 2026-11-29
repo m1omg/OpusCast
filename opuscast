@@ -12,8 +12,10 @@
   opuscast --desktop              show this PC's screen and sound on the TV (--size 720, --fps 60,
                                   --screen 2, --no-sound, --bring-back); if the TV leaves it, it's
                                   still shared: OpusCast is among the TV's sources, or press Enter
-  ... --even-sound                even out the sound: loud scenes quieter, quiet ones louder (the
-                                  TV's volume follows the file's loudness; nothing is re-encoded)
+  ... --even-sound[=night]        even out the sound: loud scenes quieter, quiet ones louder (light,
+                                  normal - the default - or night); the picture isn't re-encoded
+  ... --eq dialogue|small|bass|...equalizer: a preset or ten dB values (31 Hz ... 16 kHz)
+  ... --keep-surround             keep 5.1 sound (a soundbar or receiver), not voices-forward stereo
   opuscast --list                 show devices on the network and which can play video
   opuscast --stop                 stop whatever the TV is playing
 """
@@ -34,11 +36,16 @@ def states():
             "TRANSITIONING": _("loading"), "NO_MEDIA_PRESENT": _("idle"), "UNREACHABLE": _("not responding")}
 
 
-def start(tv, server, path, start_at=0, subtitle=None, media_obj=None):
+def start(tv, server, path, start_at=0, subtitle=None, media_obj=None, snd=None):
     """Publish and start a video (or start already published media). If the start commands fail, the
     TV may still play it (a Samsung asks "Allow this device?" the first time and carries the commands
-    out once allowed): say so and go on."""
-    item = media_obj or server.publish(os.path.abspath(path), subtitle)
+    out once allowed): say so and go on. snd: the sound settings (opuscast_sound.Sound)."""
+    item = media_obj
+    if item is None:
+        processed, why = core.prepare_sound(os.path.abspath(path), snd, tv)
+        if why:
+            print(_("The sound goes to the TV as it is: {why}").format(why=why))
+        item = server.publish(os.path.abspath(path), subtitle, processed=processed)
     try:
         item["captions"] = core.play_media(tv, server, item, start_at, subs_on=subtitle is not None)
         item["start_error"] = None
@@ -50,7 +57,7 @@ def start(tv, server, path, start_at=0, subtitle=None, media_obj=None):
     return item
 
 
-def wait_until_done(tv, server, item, quiet=False, leveler=None):
+def wait_until_done(tv, server, item, quiet=False):
     """Follow the TV until it's done. Returns None if it never started, else True when it played to
     the end and False when it was stopped half-way (or something else is on the TV now)."""
     seen, last, start_time, warned = False, None, time.time(), False
@@ -77,8 +84,6 @@ def wait_until_done(tv, server, item, quiet=False, leveler=None):
         except core.TVError:
             state, uri, answering, now_pos, now_dur = "UNREACHABLE", None, None, None, None
         ours = not uri or item["url_path"] in uri
-        if leveler:
-            leveler.saw(now_pos if ours else None, ours and state == "PLAYING")
         if ours and state == "PLAYING":
             pos, dur = now_pos if now_pos is not None else pos, now_dur or dur
         if item.get("start_error") is not None and not seen and not retried and answering \
@@ -103,11 +108,24 @@ def wait_until_done(tv, server, item, quiet=False, leveler=None):
                 except core.TVError:
                     pass
             seen = True
-        elif seen and item["kind"] != "image" and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours):
+        elif seen and item["kind"] != "image" and (state in ("STOPPED", "NO_MEDIA_PRESENT") or not ours) \
+                and not core.restarting(item):
             length = dur or item["meta"].get("duration") or 0
             return ours and (not length or pos >= length - 5)
         elif seen and item["kind"] == "image":
             return True  # shown: the slideshow decides how long
+
+
+def describe_sound(snd):
+    """'evened out (Night) · equalizer: Clear voices · surround kept' for the command line."""
+    bits = []
+    if snd.even != "off":
+        bits.append(_("evened out ({level})").format(level=core.sound.level_names()[snd.even]))
+    if any(snd.eq):
+        bits.append(_("equalizer: {preset}").format(preset=core.sound.preset_names()[snd.eq_preset()]))
+    if snd.keep_surround:
+        bits.append(_("surround kept"))
+    return " · ".join(bits) or _("as it is")
 
 
 def parse_start(text):
@@ -149,15 +167,18 @@ def pick_subtitle(video, choice):
     sys.exit(_("No such subtitle file: {path}").format(path=choice))
 
 
-def play_songs(tv, server, songs, leveler=None):
+def play_songs(tv, server, songs, snd=None):
     """One after another; stops when a song is stopped half-way on the TV."""
+    processing = snd is not None and snd.active and core.have("ffmpeg")
     for n, path in enumerate(songs, 1):
         tags = media.audio_tags(path)
         play, mime = path, None
-        if media.needs_mp3(tv, core.mime_of(path, "audio")):
-            print(_("Converting {name} to MP3 - the TV doesn't play this format…").format(name=os.path.basename(path)))
+        if media.needs_mp3(tv, core.mime_of(path, "audio"), snd):
+            if not processing:
+                print(_("Converting {name} to MP3 - the TV doesn't play this format…").format(
+                    name=os.path.basename(path)))
             try:
-                play, mime = media.to_mp3(path), "audio/mpeg"
+                play, mime = media.to_mp3(path, sound=snd), "audio/mpeg"
             except core.TVError as e:
                 print(_("Can't play {name}: {error}").format(name=os.path.basename(path), error=e))
                 continue
@@ -167,17 +188,24 @@ def play_songs(tv, server, songs, leveler=None):
         if cover:
             song["meta"]["cover_path"], song["meta"]["cover_mime"] = server.add_extra(song, *cover), cover[0]
         start(tv, server, play, media_obj=song)
-        if leveler:
-            leveler.follow(tv, path)
+        if processing and n < len(songs):  # the next one ready by the time this one ends
+            threading.Thread(target=_prepare_song, args=(songs[n], snd), daemon=True).start()
         line = " · ".join(x for x in (song["title"], media.song_line(tags)) if x)
         print(f"[{n}/{len(songs)}] {line}")
-        result = wait_until_done(tv, server, song, quiet=True, leveler=leveler)
+        result = wait_until_done(tv, server, song, quiet=True)
         if result is None:
             return False
         if result is False:
             print(_("Stopped on the TV."))
             return True
     return True
+
+
+def _prepare_song(path, snd):
+    try:
+        media.to_mp3(path, sound=snd)
+    except core.TVError:
+        pass  # it says so when its turn comes
 
 
 def show_photos(tv, server, photos, every):
@@ -223,7 +251,7 @@ def cast_desktop(tv, server, cfg, a):
         if pick:
             area = pick[1:5]
     cast = desk.DesktopCast(height=a.size, fps=a.fps, sound=not a.no_sound, area=area,
-                            restore_token=cfg.get("portal_token"), even=a.even_sound)
+                            restore_token=cfg.get("portal_token"), even=a.snd)
     loop = None
     if desk.session_kind() == "wayland":  # the screen-cast portal answers through a GLib main loop
         from gi.repository import GLib
@@ -358,11 +386,23 @@ def main():
     ap.add_argument("--bring-back", action="store_true",
                     help=_("desktop: if the TV leaves it, show it there again by itself (leave it twice in a row "
                            "to stop)"))
-    ap.add_argument("--even-sound", action="store_true",
-                    help=_("even out the sound: loud scenes quieter, quiet ones louder (nothing is re-encoded)"))
+    ap.add_argument("--even-sound", nargs="?", const="normal", metavar="LEVEL",
+                    help=_("even out the sound: loud scenes quieter, quiet ones louder - light, normal (without "
+                           "LEVEL) or night; the picture isn't re-encoded"))
+    ap.add_argument("--eq", metavar="PRESET",
+                    help=_("equalizer: flat, dialogue, small (TV speakers), bass, treble, or ten dB values for "
+                           "31 Hz to 16 kHz, e.g. 0,0,-2,0,0,1,3,3,1,0"))
+    ap.add_argument("--keep-surround", action="store_true",
+                    help=_("keep surround sound (a soundbar or receiver) instead of stereo with the voices forward"))
     ap.add_argument("--list", action="store_true", help=_("show devices on the network and which can play video"))
     ap.add_argument("--stop", action="store_true", help=_("stop playback on the TV and exit"))
     a = ap.parse_args()
+    if a.even_sound is not None and a.even_sound not in core.sound.LEVELS:
+        if os.path.exists(a.even_sound):  # "--even-sound VIDEO": the level was left out
+            a.file.insert(0, a.even_sound)
+            a.even_sound = "normal"
+        else:
+            ap.error(_("--even-sound takes light, normal, night or off"))
 
     if a.list:
         list_devices()
@@ -386,6 +426,12 @@ def main():
             print(f" {n}. {e['label']}" + ("" if e["ok"] else f"  ({e['why']})"))
         return
     start_at = parse_start(a.start)
+    try:
+        gains = core.sound.parse_eq(a.eq) if a.eq else None
+    except ValueError:
+        sys.exit(_("--eq takes a preset ({names}) or ten dB values separated by commas").format(
+            names=", ".join(core.sound.EQ_PRESETS)))
+    a.snd = core.sound.Sound(a.even_sound or "off", gains, a.keep_surround)
     subtitle = None
     if a.sub:
         entry = pick_subtitle(os.path.abspath(a.file), a.sub)
@@ -413,20 +459,19 @@ def main():
             device=tv.name))
 
     server = core.MediaServer()
-    leveler = None
-    if a.even_sound and not a.desktop and kind != "image":
-        if core.Leveler.available():
-            leveler = core.Leveler()
-            print(_("Evening out the sound: the TV's volume follows the loudness (set the volume as usual)."))
+    if a.snd.active and kind != "image":
+        if not core.sound.have_ffmpeg():
+            print(_("Processing the sound needs ffmpeg:") + " " + core.install_hint(["subs"]))
+            a.snd = core.sound.Sound()
         else:
-            print(_("Evening out the sound needs ffmpeg:") + " " + core.install_hint(["subs"]))
+            print(_("Sound: {how}").format(how=describe_sound(a.snd)))
     try:
         if a.desktop:
             cast_desktop(tv, server, cfg, a)
             print(_("Finished."))
             return
         if kind == "audio":
-            if not play_songs(tv, server, files, leveler):
+            if not play_songs(tv, server, files, a.snd):
                 sys.exit(1)
             print(_("Finished."))
             return
@@ -439,13 +484,14 @@ def main():
             print(_("Skynet is booting…"))
             wait_until_done(tv, server, start(tv, server, opuscast_intro.ensure_intro()))
         for n, video in enumerate(files):
-            item = start(tv, server, video, start_at if n == 0 else 0, subtitle=subtitle if n == 0 else None)
-            if leveler:
-                leveler.follow(tv, os.path.abspath(video), start_at if n == 0 else 0)
+            item = start(tv, server, video, start_at if n == 0 else 0, subtitle=subtitle if n == 0 else None,
+                         snd=a.snd)
             print(_("Playing on {tv}: {title}").format(tv=tv.name, title=item["title"]))
             if n == 0:
                 print(_("(keep this open while you watch - Ctrl+C stops)"))
-            result = wait_until_done(tv, server, item, leveler=leveler)
+            result = wait_until_done(tv, server, item)
+            if item.get("sound_error"):
+                print(_("Processing the sound failed: {error}").format(error=item["sound_error"]))
             if result is None:
                 sys.exit(1)
             if result is False:
@@ -460,8 +506,6 @@ def main():
     except (core.TVError, RuntimeError, OSError) as e:
         sys.exit(_("Error: {error}").format(error=e))
     finally:
-        if leveler:
-            leveler.close(wait=True)  # the user's volume back on the TV
         server.close()
 
 
