@@ -38,7 +38,7 @@ from opuscast_i18n import _  # noqa: E402
 import opuscast_sound as sound  # noqa: E402
 
 APP_NAME = "OpusCast"
-APP_VERSION = "1.1"
+APP_VERSION = "1.1.1"
 APP_ID = "io.github.m1omg.OpusCast"
 DEFAULT_PORT = 8765
 RENDERER = "urn:schemas-upnp-org:device:MediaRenderer:1"
