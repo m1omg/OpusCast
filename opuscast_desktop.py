@@ -76,6 +76,10 @@ def input_queue(packets):
     return ["-thread_queue_size", str(packets)] if _queue_ok else []
 
 
+# captured pictures waiting for the encoder: a few, so a busy moment skips pictures instead of holding
+# the stream back (64 here let it fall 3 s behind live: the TV ran dry, dropped the sound and stayed behind)
+GRAB_QUEUE = 4
+
 def video_encoder():
     """(name, VA-API device) of the first video encoder that really works here: libx264, then the
     graphics card (VA-API), then OpenH264 - else MPEG-2, which every DLNA TV plays too."""
@@ -549,9 +553,15 @@ class DesktopCast:
             raise core.TVError(_("ffmpeg here can't encode video"))
         self.sound = sound_source() if self.want_sound else None
         pre, vf, venc = encoder_args(self.encoder, dev, self.fps, self.height)
-        even = ["-af", core.sound.build_chain(self.even, live=True)] if self.even.active and self.sound else []
-        out = ["-map", "0:v:0", "-map", audio_map, *venc, *even, "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
-               "-ac", "2", "-f", "mpegts", "-mpegts_flags", "+resend_headers", "-muxdelay", "0",
+        # the sound: a moment the sound server didn't deliver becomes silence, not a hole in the sound's
+        # times (and the sound is kept in step with the picture's clock); then evened out, if asked
+        af = "aresample=async=1000"
+        if self.even.active and self.sound:
+            af += "," + core.sound.build_chain(self.even, live=True)
+        # the TV's clock (PCR) every 20 ms - ffmpeg's own choice is close to 100 ms, DVB's limit is 40
+        out = ["-map", "0:v:0", "-map", audio_map, *venc, "-af", af,
+               "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-f", "mpegts",
+               "-mpegts_flags", "+resend_headers", "-pcr_period", "20", "-muxdelay", "0",
                "-muxpreload", "0", "-flush_packets", "1", "pipe:1"]
         return pre, vf, out
 
@@ -569,7 +579,7 @@ class DesktopCast:
         audio = [*input_queue(1024), "-f", "pulse", "-sample_rate", "48000", "-channels", "2",
                  "-fragment_size", "4096", "-i", self.sound] if self.sound else SILENCE
         display = os.environ.get("DISPLAY", ":0")
-        grab = [*input_queue(64), "-f", "x11grab", "-draw_mouse", "1", "-framerate", str(self.fps)]
+        grab = [*input_queue(GRAB_QUEUE), "-f", "x11grab", "-draw_mouse", "1", "-framerate", str(self.fps)]
         if self.area:
             x, y, w, h = self.area
             grab += ["-video_size", f"{w - w % 2}x{h - h % 2}", "-i", f"{display}+{x},{y}"]
@@ -589,7 +599,7 @@ class DesktopCast:
                 self.loopback = _Loopback()
             except Exception:  # noqa: BLE001 - PortAudio errors come in many types
                 self.sound = None  # the picture still goes, without sound
-        grab = [*input_queue(64), "-f", "gdigrab", "-framerate", str(self.fps), "-draw_mouse", "1"]
+        grab = [*input_queue(GRAB_QUEUE), "-f", "gdigrab", "-framerate", str(self.fps), "-draw_mouse", "1"]
         if self.area:
             x, y, w, h = self.area
             grab += ["-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{w - w % 2}x{h - h % 2}"]
@@ -623,7 +633,7 @@ class DesktopCast:
         except core.TVError as e:
             self._fail(done, str(e))
             return
-        grab = [*input_queue(64), "-f", "avfoundation", "-capture_cursor", "1", "-framerate",
+        grab = [*input_queue(GRAB_QUEUE), "-f", "avfoundation", "-capture_cursor", "1", "-framerate",
                 str(self.fps), "-i", f"{video}:{sound if sound is not None else 'none'}"]
         if sound is None:
             self.sound = None
@@ -639,10 +649,10 @@ class DesktopCast:
             return
         audio = [*input_queue(1024), "-f", "pulse", "-sample_rate", "48000", "-channels", "2",
                  "-fragment_size", "4096", "-i", self.sound] if self.sound else SILENCE
-        raw = [*input_queue(64), "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        raw = [*input_queue(GRAB_QUEUE), "-f", "rawvideo", "-pix_fmt", "yuv420p",
                "-video_size", f"{self.width}x{self.height}", "-framerate", str(self.fps),
                "-use_wallclock_as_timestamps", "1", "-i", "pipe:0"]
-        if not self._run(done, [*pre, *raw, *audio, "-vf", vf, "-r", str(self.fps), *out], stdin=subprocess.PIPE,
+        if not self._run(done, [*pre, *raw, *audio, "-vf", vf, *out], stdin=subprocess.PIPE,
                          wait=False):
             return
         stdin = self.proc.stdin

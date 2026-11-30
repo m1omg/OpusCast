@@ -263,6 +263,9 @@ def processing_checks(media):
         if r.returncode:
             break
     check(r.returncode == 0, "every equalizer preset is a filter ffmpeg takes")
+    live = [snd.build_chain(snd.Sound(level), live=True) for level in ("light", "normal", "night")]
+    check(not any("dynaudnorm" in c for c in live),
+          "the desktop's sound isn't held back (a leveler looking ahead made ffmpeg hold the pictures too)")
     s = snd.Sound.from_config({"even_sound": True})
     check(s.even == "normal" and not any(s.eq), "the earlier on/off setting is Normal now")
     return clip
