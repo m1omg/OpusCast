@@ -52,7 +52,15 @@ DYNAMICS = {
     "night": {"frame": 200, "smooth": 15, "boost": 8, "rms": 0.12, "threshold": -22, "ratio": 4, "attack": 3,
               "release": 150, "makeup": 2.5, "centre": 2},
 }
-LIVE_LEVELER = (150, 7)  # the desktop: frame (ms), frames - it holds the sound back half a second
+# the desktop is live: nothing may look ahead (a leveler holding the sound back half a second made ffmpeg
+# hold the pictures too, and the TV got them in fits). Instead a slow, linked compressor rides the level
+# (threshold dBFS, ratio, attack and release ms, makeup dB) before the fast one. Same test film: Light
+# leaves about 9 dB, Normal 3, Night 1.5, about as loud as the files, with no delay at all.
+LIVE_LEVELER = {
+    "light": (-35, 4, 300, 2500, 12),
+    "normal": (-40, 8, 300, 2500, 18),
+    "night": (-45, 10, 200, 2000, 22),
+}
 CEILING = -1.0  # dBFS the limiter holds the peaks under
 
 
@@ -217,8 +225,8 @@ def output_channels(sound, channels, layout):
 
 
 def build_chain(sound, channels=2, layout="stereo", live=False):
-    """The ffmpeg -af graph for this sound. live: for the desktop, a leveler that looks only half a
-    second ahead (it holds the sound, and so the picture, back that long)."""
+    """The ffmpeg -af graph for this sound. live: for the desktop, where nothing may hold the sound back
+    (the limiter's 5 ms aside)."""
     parts = []
     dyn = DYNAMICS.get(sound.even)
     out_ch = output_channels(sound, channels, layout)
@@ -229,9 +237,13 @@ def build_chain(sound, channels=2, layout="stereo", live=False):
         parts.append("aformat=channel_layouts=5.1")
     parts.append("highpass=f=35:p=2")
     parts += equalizer(sound.eq)
+    if dyn and live:
+        threshold, ratio, attack, release, makeup = LIVE_LEVELER[sound.even]
+        parts.append(f"acompressor=threshold={_db(threshold):.4f}:ratio={ratio}:attack={attack}:release={release}:"
+                     f"knee=6:detection=rms:link=maximum:makeup={_db(makeup):.3f}")
+    elif dyn:
+        parts.append(f"dynaudnorm=f={dyn['frame']}:g={dyn['smooth']}:p=0.9:m={dyn['boost']}:r={dyn['rms']}")
     if dyn:
-        frame, smooth = LIVE_LEVELER if live else (dyn["frame"], dyn["smooth"])
-        parts.append(f"dynaudnorm=f={frame}:g={smooth}:p=0.9:m={dyn['boost']}:r={dyn['rms']}")
         parts.append(f"acompressor=threshold={_db(dyn['threshold']):.4f}:ratio={dyn['ratio']}:"
                      f"attack={dyn['attack']}:release={dyn['release']}:knee=2.8:detection=rms:link=maximum:"
                      f"makeup={_db(dyn['makeup']):.3f}")
