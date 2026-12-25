@@ -23,8 +23,8 @@ No apps on the TV, no servers to set up. OpusCast hands the file to the TV over 
   `--bring-back`) it comes back by itself; leave it again right away and it stays off. Only the TV you
   share to sees your desktop there, and nobody watching for 30 minutes ends sharing.
 - **Even out the sound, and an equalizer** (the *Sound* button): loud scenes quieter, quiet ones louder,
-  done to the sound itself on its way to the TV. The picture is copied as it is (nothing re-encoded, no
-  quality lost); only the sound goes through ffmpeg: a leveler that looks a few seconds ahead and brings
+  done to the sound itself on its way to the TV. Sound adjustments alone leave the picture unchanged.
+  FFmpeg runs a leveler that looks a few seconds ahead and brings
   each scene to the same level, a compressor for explosions and shots, and a limiter so nothing clips.
   *Light*, *Normal* or *Night* (for watching quietly), a 10-band equalizer with presets (*Clear voices*,
   *Small TV speakers*, …), and films with 5.1 sound become stereo with the voices forward, unless you
@@ -148,6 +148,11 @@ Space slideshow on/off · desktop: Space shows it on the TV again after the TV l
 ## Notes
 
 - Keep OpusCast open while you watch. The TV reads the file from your PC as it plays.
+- On Samsung Q85R TVs, OpusCast converts MPEG-4 Part 2 video in AVI files to H.264 during playback.
+  This requires FFmpeg with libx264 and ffprobe. It uses extra CPU and leaves the original file intact.
+  The stream uses the first audio track, with AAC stereo by default.
+- If discovery misses a Samsung TV, OpusCast also checks known Samsung devices on the local network
+  for a DLNA renderer. If the TV is still missing, enter its IP address and check the firewall settings above.
 - The TV does the decoding, so what plays depends on the TV. Samsung TVs don't support
   Dolby Vision; such files may not play.
 - Music and photos need OpusCast open too: it hands the TV one song or photo at a time.

@@ -1236,7 +1236,7 @@ class OpusCastWindow(QMainWindow):
         entry, data = subtitle if subtitle else (None, None)
         if media is None:
             processed = None
-            if kind == "movie" and self.sound.active:
+            if kind == "movie":
                 processed, why = core.prepare_sound(path, self.sound, self.tv)
                 if why:
                     self.show_info(_("The sound goes to the TV as it is: {why}").format(why=why), WARNING)

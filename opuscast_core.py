@@ -605,11 +605,33 @@ def _load_tvs(locations):
 
 def discover(timeout=3.0):
     """Find DLNA renderers (TVs) on the LAN."""
-    return _load_tvs(_ssdp(RENDERER, timeout))
+    tvs = _load_tvs(_ssdp(RENDERER, timeout))
+    if tvs:
+        return tvs
+    arp = _arp_table()
+    return [TV(d) for d in _samsung_renderers(arp, _vendors(arp.values()), set())]
+
+
+def _samsung_renderers(arp, vendors, known):
+    """Samsung TVs can serve DLNA descriptions even when SSDP replies are lost."""
+    def describe(host):
+        try:
+            d = _describe(SAMSUNG_DESCRIPTION.format(h=host), timeout=1.5)
+            if d["host"] == host and "AVTransport" in d["services"]:
+                return d
+        except DESC_ERRORS:
+            pass
+        return None
+
+    hosts = [h for h, mac in arp.items() if h not in known
+             and "samsung" in (vendors.get(mac) or "").lower()]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [d for d in pool.map(describe, hosts) if d]
 
 
 # where common renderers describe themselves, for a TV that doesn't answer searches
-KNOWN_DESCRIPTIONS = ("http://{h}:9197/dmr",  # Samsung
+SAMSUNG_DESCRIPTION = "http://{h}:9197/dmr"
+KNOWN_DESCRIPTIONS = (SAMSUNG_DESCRIPTION,
                       "http://{h}:52323/dmr.xml",  # Sony
                       "http://{h}:1400/xml/device_description.xml")  # Sonos
 
@@ -824,6 +846,8 @@ def scan_network(timeout=3.0):
     arp = _arp_table()
     hosts = set(arp) | {d["host"] for d in descs} | ({my_ip} if my_ip else set())
     vendors = _vendors(list(arp.values()))
+    known = {d["host"] for d in descs if "AVTransport" in d["services"]}
+    descs.extend(_samsung_renderers(arp, vendors, known))
     hostnames = _reverse_dns(hosts, 1.5)
 
     devices = []
@@ -2098,20 +2122,22 @@ def _reshow_when_playing(tv, server, media, seq, start_at, seen):
 
 
 def play(tv, tries=5):
-    """Play, allowing for TVs that are still busy taking the new URL (UPnP error 701, "transition not
-    available" - Sony, Philips and others) and for those that start by themselves."""
+    """Retry a busy renderer (701) or locked transport (705) unless playback already started."""
     for attempt in range(tries):
         try:
             tv.play()
             return
         except TVError as e:
-            if e.code != 701 or attempt == tries - 1:
+            if e.code not in (701, 705):
                 raise
             try:
-                if tv.state() in ("PLAYING", "TRANSITIONING"):
+                state = tv.state()
+                if state == "PLAYING" or (state == "TRANSITIONING" and e.code == 701):
                     return
             except TVError:
                 pass
+            if attempt == tries - 1:
+                raise
             time.sleep(0.7)
 
 
@@ -2253,9 +2279,13 @@ class ShareWatch:
 # ---------------------------------------------------------------- processing the sound
 
 def prepare_sound(path, settings, tv=None):
-    """What publish(processed=...) needs to send this video with its sound processed (opuscast_sound),
-    or (None, why not) - then it goes to the TV as it is."""
-    if settings is None or not settings.active:
+    """Prepare audio processing or a TV-specific video conversion for publish()."""
+    # Samsung Q85R accepts an AVI URI but stalls on MPEG-4 Part 2.
+    samsung_avi = (str(path).lower().endswith(".avi") and tv is not None
+                   and "samsung" in (tv.manufacturer or "").lower()
+                   and "Q85R" in (tv.model or "").upper())
+    settings = settings or sound.Sound()
+    if not settings.active and not samsung_avi:
         return None, None
     if not sound.have_ffmpeg():
         return None, _("processing the sound needs ffmpeg")
@@ -2264,6 +2294,11 @@ def prepare_sound(path, settings, tv=None):
         return None, _("ffmpeg can't read this file")
     if not info["audio"]:
         return None, _("this video has no sound")
+    if samsung_avi and info["video"] == "mpeg4" and sound.have_x264():
+        return {"path": path, "info": dict(info, transcode_h264=True), "sound": settings,
+                "container": "mpegts", "mime": "video/mpeg"}, None
+    if not settings.active:
+        return None, None
     how = sound.container_for(info, tv.accepts if tv is not None else None)
     if how is None:
         return None, _("its picture format ({codec}) can't be sent this way").format(codec=info["video"] or "?")

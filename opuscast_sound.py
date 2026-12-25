@@ -1,7 +1,6 @@
 """OpusCast sound processing: evening out the sound and an equalizer, done to the sound itself.
 
-The picture is copied as it is (nothing re-encoded, no quality lost); only the sound goes through
-ffmpeg on its way to the TV:
+Video is copied unless the TV needs H.264 conversion. The optional sound filters run in ffmpeg:
 
   1. channels  - films with surround sound become stereo with the voices forward (the centre channel
                  louder than the effects), unless "keep surround" is on (a soundbar or receiver)
@@ -66,6 +65,16 @@ CEILING = -1.0  # dBFS the limiter holds the peaks under
 
 def have_ffmpeg():
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def have_x264():
+    """Some distributions ship ffmpeg without the libx264 encoder."""
+    try:
+        result = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                                timeout=5, **_no_window())
+        return b"libx264" in result.stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def preset_names():
@@ -359,9 +368,15 @@ def stream_command(path, info, sound, start=0.0, container="mpegts", track=0):
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"]
     if start > 0:
         cmd += ["-ss", f"{start:.3f}"]
-    cmd += ["-i", path, "-map", "0:V:0", "-map", f"0:{a['index']}", "-c:v", "copy",
-            "-af", build_chain(sound, a["channels"], a["layout"]), *audio_codec(out_ch), "-ar", "48000",
+    video = ["-c:v", "copy"]
+    if info.get("transcode_h264"):
+        video = ["-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p",
+                 "-crf", "20", "-g", "48"]
+    cmd += ["-i", path, "-map", "0:V:0", "-map", f"0:{a['index']}", *video,
+            *audio_codec(out_ch), "-ar", "48000",
             "-sn", "-dn", "-max_muxing_queue_size", "4096", "-max_interleave_delta", "0"]
+    if sound.active:
+        cmd += ["-af", build_chain(sound, a["channels"], a["layout"])]
     if container == "mpegts":
         cmd += ["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
     else:

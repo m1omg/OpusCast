@@ -234,6 +234,56 @@ def streams(cmd):
             for x in json.loads(out or b"{}").get("streams", [])]
 
 
+def samsung_checks():
+    from unittest.mock import Mock, patch
+    import opuscast_sound as snd
+
+    host = "192.0.2.10"
+    arp = {host: "a", "192.0.2.11": "b", "192.0.2.12": "c"}
+    vendors = {"a": "Samsung Electronics", "b": "Other", "c": "Samsung"}
+    desc = {"host": host, "services": {"AVTransport": {}}}
+    with patch.object(core, "_describe", return_value=desc) as describe:
+        found = core._samsung_renderers(arp, vendors, {"192.0.2.12"})
+        check(found == [desc] and describe.call_count == 1 and
+              describe.call_args[0][0] == "http://192.0.2.10:9197/dmr",
+              "direct discovery only checks missing Samsung renderers")
+    with patch.object(core, "_describe", side_effect=TimeoutError):
+        check(not core._samsung_renderers(arp, vendors, set()), "offline Samsung devices are skipped")
+
+    tv = Mock(manufacturer="Samsung Electronics", model="QE65Q85RATXXH")
+    with patch.object(core.time, "sleep"):
+        tv.play.side_effect = [core.TVError("locked", 705), None]
+        tv.state.return_value = "TRANSITIONING"
+        core.play(tv)
+        check(tv.play.call_count == 2, "retry Play after a temporary transport lock")
+        tv.play.reset_mock()
+        tv.play.side_effect = core.TVError("locked", 705)
+        tv.state.return_value = "PLAYING"
+        core.play(tv)
+        check(tv.play.call_count == 1, "leave a playing TV alone")
+        tv.state.return_value = "STOPPED"
+        try:
+            core.play(tv, tries=2)
+        except core.TVError as error:
+            check(error.code == 705 and tv.play.call_count == 3, "persistent lock reported after two tries")
+        else:
+            check(False, "persistent transport lock silently ignored")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "movie.AVI")
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2", "-f", "lavfi", "-i",
+               "anullsrc=r=48000:cl=stereo", "-shortest", "-c:v", "mpeg4", "-c:a", "ac3", path)
+        proc, why = core.prepare_sound(path, None, tv)
+        check(proc and not why and proc["mime"] == "video/mpeg", "Q85R conversion with sound effects off")
+        if proc:
+            cmd = snd.stream_command(path, proc["info"], proc["sound"])
+            check("-af" not in cmd and streams(cmd) == ["h264", "aac,2"], "AVI to H.264 and AAC stereo")
+        with patch.object(snd, "have_x264", return_value=False):
+            check(core.prepare_sound(path, None, tv) == (None, None), "no conversion without libx264")
+        tv.model = "Other"
+        check(core.prepare_sound(path, None, tv) == (None, None), "other models keep original AVI")
+
+
 def processing_checks(media):
     """The sound processing itself: a clip with a scene 18 dB louder than the rest."""
     import opuscast_sound as snd
@@ -373,6 +423,7 @@ def main():
 
     tv_source_checks(tv)
     print("processing the sound", flush=True)
+    samsung_checks()
     clip = processing_checks(media)
     serving_checks(tv, clip)
     even_sound_checks(env, tv, media, clip)
