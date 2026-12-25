@@ -108,7 +108,7 @@ jobs:
           test -n "$url" || { echo "::error::no FFmpeg release build found at BtbN"; exit 1; }
           echo "$url"
           curl -fsSL -o ff.zip "$url"
-          unzip -q ff.zip -d ff
+          python -m zipfile -e ff.zip ff
           mkdir -p build-extra/ffmpeg
           cp ff/*/bin/* build-extra/ffmpeg/
           rm -f build-extra/ffmpeg/ffplay.exe
